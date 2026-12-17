@@ -1,0 +1,1464 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lode Runner</title>
+<meta name="description" content="Dig, climb and grab every coin — trap the guards, then climb out the top">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--background); color: var(--foreground); font-family: ui-monospace, "JetBrainsMono Nerd Font", monospace; }
+  canvas { display: block; }
+  #hud { position: fixed; inset: 16px 20px auto 20px; display: flex; justify-content: space-between; font-size: 20px; pointer-events: none; }
+  .screen { position: fixed; inset: 0; display: none; place-items: center; text-align: center; pointer-events: none; background: color-mix(in srgb, var(--background) 45%, transparent); }
+  .screen.show { display: grid; }
+  .screen > div { padding: 28px 44px; border-radius: 14px; background: color-mix(in srgb, var(--background) 88%, transparent); border: 1px solid color-mix(in srgb, var(--foreground) 14%, transparent); }
+  .screen button, .screen [data-click] { pointer-events: auto; }
+  .screen h1 { margin: 0 0 16px; font-size: 64px; letter-spacing: 4px; color: var(--accent); }
+  .screen p { margin: 8px 0; font-size: 18px; }
+  .key { color: var(--accent); }
+  .dim { color: color-mix(in srgb, var(--foreground) 55%, var(--background)); }
+  #help table { margin: 12px auto; border-spacing: 20px 6px; font-size: 18px; text-align: left; }
+  #banner { position: fixed; inset: 20% 0 auto 0; text-align: center; font-size: 46px; letter-spacing: 6px; color: var(--accent); opacity: 0; transition: opacity .25s; pointer-events: none; }
+  #banner.show { opacity: 1; }
+  #status { color: var(--foreground); opacity: .8; }
+</style>
+<!-- three.js 0.180 and its bloom passes, as one global THREE. Game Vibes keeps
+     three.min.js beside the games, since a page opened from a file can load a
+     script next to it but not a module. -->
+<script src="../three.min.js"></script>
+<script>window.THREE||document.write('<script src="three.min.js"><\/script>')</script>
+</head>
+<body>
+<div id="hud"><span id="score">0</span><span id="status"></span><span class="dim">BEST <span id="best">—</span></span></div>
+<div id="banner"></div>
+
+<div id="title" class="screen show"><div>
+  <h1>LODE RUNNER</h1>
+  <p>Grab every coin, then climb the exit ladder out the top. Dig holes to trap the guards — a trapped guard coughs up its coin.</p>
+  <p><span class="key">←</span> <span class="key">→</span> run · <span class="key">↑</span> <span class="key">↓</span> climb ladders · <span class="key">Z</span>/<span class="key">X</span> dig · <span class="key">Space</span> start</p>
+   <p id="start-level" class="key"></p>
+  <p class="dim">? for all controls</p>
+</div></div>
+
+<div id="paused" class="screen"><div>
+  <h1>PAUSED</h1>
+  <p>Press <span class="key">Esc</span> to resume</p>
+  <p class="leave">Press <span class="key">Q</span> to go back to Game Vibes</p>
+</div></div>
+
+<div id="over" class="screen"><div>
+  <h1 id="over-title">GAME OVER</h1>
+  <p id="over-detail"></p>
+  <p id="over-best" class="key"></p>
+  <p>Press <span class="key">Space</span> to play again</p>
+</div></div>
+
+<div id="help" class="screen"><div>
+  <h1>CONTROLS</h1>
+  <table>
+    <tr><td class="key">← → ↑ ↓ / A D W S</td><td>Run, climb ladders, hang on ropes</td></tr>
+    <tr><td class="key">Z / X</td><td>Dig a hole to your left / right</td></tr>
+    <tr><td class="key">R</td><td>Restart level (lose a life)</td></tr>
+    <tr><td class="key">Space</td><td>Start, play again</td></tr>
+    <tr><td class="key">Esc / P</td><td>Pause, resume, back to all games</td></tr>
+    <tr><td class="key">M</td><td>Sound on or off</td></tr>
+    <tr><td class="key">?</td><td>This help</td></tr>
+  </table>
+  <p class="dim">Press any key to close</p>
+</div></div>
+
+<script type="module">
+
+// =============================================================================
+// SETTINGS — change these.
+// NAME namespaces saved data. PALETTE is the desktop's theme, which Game Vibes hands the game
+// as it opens; the colours written here only stand in without one, so leave them and take
+// every colour in the game from PALETTE.
+// =============================================================================
+const NAME = 'loderunner';
+const PALETTE = themed({
+  mode: 'dark',
+  background: '#1a1b26', foreground: '#a9b1d6', accent: '#7aa2f7', muted: '#414868',
+  red: '#f7768e', green: '#9ece6a', yellow: '#e0af68', blue: '#7aa2f7', magenta: '#ad8ee6', cyan: '#449dab', orange: '#eb927b',
+});
+const BEST_IS = 'higher';                 // 'lower' for times and move counts: then only a won round can set it
+const formatScore = value => Math.floor(value).toLocaleString();
+const KEY_REPEAT = false;                 // true: a held move key repeats, for cursors on boards and cards
+
+// =============================================================================
+// THE FRAME, PART ONE: what the game builds on. Keep it; change only ACTIONS, the camera,
+// the lights and the fog. The game may use: renderer, scene, camera, sun, fitCamera, saved,
+// FIXED_SEED, random, isHeld, wasPressed, pointer, wasClicked, pick, pickPlane, sound, noise,
+// score, best, state, shake, $. Names starting with _ are the frame's alone.
+// =============================================================================
+
+// omarchy-games-vibes-launch opens the game as index.html#palette=<the current theme as JSON>, and
+// `omarchy agent look page --theme` does the same for another theme. #seed=1 replays the same round.
+function launchParam(name) {
+  return new URLSearchParams(location.hash.slice(1)).get(name);
+}
+
+function themed(fallback) {
+  let current = {};
+  try { current = JSON.parse(launchParam('palette') ?? '{}'); } catch {}
+  const palette = { ...fallback };
+  for (const key of Object.keys(fallback)) {
+    const value = current[key];
+    if (key === 'mode' ? value === 'light' || value === 'dark' : /^#[0-9a-f]{6}$/i.test(value ?? '')) palette[key] = value;
+  }
+  return palette;
+}
+
+for (const [key, value] of Object.entries(PALETTE)) document.documentElement.style.setProperty(`--${key}`, value);
+
+// Saved data. Storage can fail or hold junk; the game must still run.
+const saved = {
+  get(key, fallback) { try { const v = JSON.parse(localStorage.getItem(`omarchy-game:${NAME}:${key}`)); return v ?? fallback; } catch { return fallback; } },
+  set(key, value) { try { localStorage.setItem(`omarchy-game:${NAME}:${key}`, JSON.stringify(value)); } catch {} },
+  remove(key) { try { localStorage.removeItem(`omarchy-game:${NAME}:${key}`); } catch {} },
+};
+
+// Seeded randomness, so #seed=1 plays the same round on every run.
+const FIXED_SEED = launchParam('seed') !== null;
+let _seed = Number(launchParam('seed') ?? Date.now()) >>> 0;
+function random() {
+  _seed = (_seed + 0x6d2b79f5) >>> 0;
+  let t = Math.imul(_seed ^ (_seed >>> 15), _seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+// Without WebGL nothing can draw, so say so in the window rather than show a title screen that never starts.
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+} catch (error) {
+  for (const screen of document.querySelectorAll('.screen, #hud')) screen.remove();
+  document.body.insertAdjacentHTML('beforeend', '<div class="screen show"><div><h1>NO 3D</h1><p>This game needs WebGL, and the browser could not start it on this computer.</p><p class="dim"></p></div></div>');
+  document.querySelector('.screen .dim').textContent = error.message;
+  throw error;
+}
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(PALETTE.background);
+scene.fog = new THREE.Fog(PALETTE.background, 90, 200);   // the board sits ~30 units out: effectively unfogged
+
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100);   // resized() fits the 28x16 board to the window
+
+// Lit this way, a MeshStandardMaterial shows close to its PALETTE colour in dark and light themes alike.
+const _light = PALETTE.mode === 'light';
+scene.add(new THREE.HemisphereLight('#ffffff', PALETTE.background, _light ? 0.7 : 0.9));
+const sun = new THREE.DirectionalLight('#ffffff', _light ? 1.2 : 1.5);
+sun.position.set(6, 15, 8);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -20, right: 20, top: 20, bottom: -20, near: 1, far: 50 });
+scene.add(sun);
+
+// Aim the camera down at a width × depth area around target, tilted from the horizontal, and back it
+// off until all four corners of the area are inside the window with a margin. Call it from resized().
+function fitCamera(width, depth, { tilt = 0.9, target = [0, 0, 0], margin = 0.9 } = {}) {
+  const corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([x, z]) => new THREE.Vector3(target[0] + x * width / 2, target[1], target[2] + z * depth / 2));
+  const place = distance => {
+    camera.position.set(target[0], target[1] + distance * Math.sin(tilt), target[2] + distance * Math.cos(tilt));
+    camera.lookAt(...target);
+    camera.updateMatrixWorld();
+  };
+  const fits = () => corners.every(corner => {
+    if (corner.clone().applyMatrix4(camera.matrixWorldInverse).z >= 0) return false;   // behind the camera
+    const p = corner.clone().project(camera);
+    return Math.abs(p.x) <= margin && Math.abs(p.y) <= margin;
+  });
+  let near = 0.5, far = 1000;
+  for (let i = 0; i < 40; i++) {
+    const distance = (near + far) / 2;
+    place(distance);
+    if (fits()) far = distance; else near = distance;
+  }
+  place(far);
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  if (typeof resized === 'function') resized();
+});
+
+// Keys. isHeld() is what is down now. wasPressed() is what went down since it was last asked: once per
+// frame for the screens, and once per simulation step inside update(), so a press is never lost or doubled.
+const ACTIONS = {
+  left: ['ArrowLeft', 'KeyA'], right: ['ArrowRight', 'KeyD'], up: ['ArrowUp', 'KeyW'], down: ['ArrowDown', 'KeyS'],
+  digLeft: ['KeyZ', 'Comma'], digRight: ['KeyX', 'Period'], restart: ['KeyR'],
+  action: ['Space', 'Enter'], pause: ['Escape', 'KeyP'], leave: ['KeyQ'], mute: ['KeyM'], help: ['Slash'],
+};
+const _held = new Set(), _pressed = new Set(), _stepPressed = new Set();
+let _inStep = false;
+const isHeld = action => ACTIONS[action].some(code => _held.has(code));
+const wasPressed = action => ACTIONS[action].some(code => (_inStep ? _stepPressed : _pressed).has(code));
+addEventListener('keydown', event => {
+  if (Object.values(ACTIONS).flat().includes(event.code)) event.preventDefault();
+  const moving = ['left', 'right', 'up', 'down'].some(action => ACTIONS[action].includes(event.code));
+  if (!event.repeat || (KEY_REPEAT && moving)) { _pressed.add(event.code); _stepPressed.add(event.code); }
+  _held.add(event.code);
+  _unlockSound();
+});
+addEventListener('keyup', event => _held.delete(event.code));
+addEventListener('blur', () => _held.clear());
+
+// The mouse, for games that want it. pointer.x/y run -1..1 across the window; wasClicked(button) works
+// like wasPressed (0 left, 1 middle, 2 right); pick(objects) is the nearest hit under the pointer, or null.
+const pointer = new THREE.Vector2(), _clicks = new Set(), _stepClicks = new Set(), _raycaster = new THREE.Raycaster();
+const wasClicked = (button = 0) => (_inStep ? _stepClicks : _clicks).has(button);
+renderer.domElement.addEventListener('pointermove', event => pointer.set(event.clientX / innerWidth * 2 - 1, -(event.clientY / innerHeight) * 2 + 1));
+renderer.domElement.addEventListener('pointerdown', event => { _clicks.add(event.button); _stepClicks.add(event.button); _unlockSound(); });
+renderer.domElement.addEventListener('contextmenu', event => event.preventDefault());
+document.addEventListener('mousedown', event => { if (event.target.closest('button')) event.preventDefault(); });  // a clicked button must not keep focus for Space
+function pick(objects) {
+  _raycaster.setFromCamera(pointer, camera);
+  return _raycaster.intersectObjects(objects, true)[0] ?? null;
+}
+function pickPlane(y = 0) {
+  _raycaster.setFromCamera(pointer, camera);
+  return _raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -y), new THREE.Vector3());
+}
+
+// Sound, synthesized so the game stays one file. Browsers allow it only after a key press or click.
+let _audio = null, _muted = saved.get('muted', false);
+function _unlockSound() {
+  try { _audio ??= new AudioContext(); _audio.resume(); } catch {}
+}
+function sound(freq = 440, seconds = 0.1, type = 'square', slideTo = freq, volume = 0.15) {
+  if (_muted || _audio?.state !== 'running') return;
+  const t = _audio.currentTime, osc = _audio.createOscillator(), gain = _audio.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), t + seconds);
+  gain.gain.setValueAtTime(volume, t);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
+  osc.connect(gain).connect(_audio.destination);
+  osc.start(t);
+  osc.stop(t + seconds);
+}
+// Noise for knocks, thuds, explosions and mechanical clicks: lower `tone` sounds duller.
+function noise(seconds = 0.15, volume = 0.2, tone = 2000) {
+  if (_muted || _audio?.state !== 'running') return;
+  const t = _audio.currentTime, buffer = _audio.createBuffer(1, Math.ceil(_audio.sampleRate * seconds), _audio.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  const source = _audio.createBufferSource(), filter = _audio.createBiquadFilter(), gain = _audio.createGain();
+  source.buffer = buffer;
+  filter.type = 'lowpass';
+  filter.frequency.value = tone;
+  gain.gain.setValueAtTime(volume, t);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
+  source.connect(filter).connect(gain).connect(_audio.destination);
+  source.start(t);
+}
+
+const $ = id => document.getElementById(id);
+let state = 'title', score = 0, best = saved.get('best', null), shake = 0;
+let _helpFrom = 'title';
+
+// =============================================================================
+// LODE RUNNER ENGINE — ported from gregoftheweb/omarchy-loderunner (MIT, © gonzo 2026):
+// its game/engine.js + game/tiles.js + game/level.js, modernised to plain JS.
+// Rules are unchanged; the only addition is `s.events` (pushes "gold", "dig",
+// "cough", "guardGold", "guardHole", "guardDie") so the game can make sounds.
+// Level texts in LEVEL_TEXTS below are the classic 150-level set the plugin ships.
+// Positions are in SUBCELLS: SUB subcells per tile. All speeds divide SUB, so
+// actors land exactly on tile boundaries and never tunnel through a wall.
+// =============================================================================
+const T = { EMPTY: 0, BRICK: 1, SOLID: 2, LADDER: 3, ROPE: 4, TRAP: 5, GOLD: 10, PLAYER: 11, GUARD: 12, EXIT: 13 };
+const TILE_BY_CHAR = { '.': T.EMPTY, ' ': T.EMPTY, '#': T.BRICK, '@': T.SOLID, 'H': T.LADDER, '-': T.ROPE, 'X': T.TRAP, '$': T.GOLD, '&': T.PLAYER, '0': T.GUARD, 'S': T.EXIT };
+
+// Parse an ASCII level into { width, height, tiles[y][x], gold[], guardStarts[], exitCells[], playerStart }.
+function parseLevel(text) {
+  const lines = String(text).replace(/\r/g, '').split('\n');
+  while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
+  const height = lines.length;
+  let width = 0;
+  for (const line of lines) width = Math.max(width, line.length);
+  const tiles = [], gold = [], guardStarts = [], exitCells = [];
+  let playerStart = { x: 1, y: 1 };
+  for (let y = 0; y < height; y++) {
+    const row = [];
+    for (let x = 0; x < width; x++) {
+      const code = TILE_BY_CHAR[lines[y][x]] ?? T.EMPTY;
+      if (code === T.GOLD) { gold.push({ x, y }); row.push(T.EMPTY); }
+      else if (code === T.PLAYER) { playerStart = { x, y }; row.push(T.EMPTY); }
+      else if (code === T.GUARD) { guardStarts.push({ x, y }); row.push(T.EMPTY); }
+      else if (code === T.EXIT) { exitCells.push({ x, y }); row.push(T.EMPTY); }
+      else row.push(code);
+    }
+    tiles.push(row);
+  }
+  return { width, height, tiles, gold, guardStarts, exitCells, playerStart };
+}
+
+const SUB = 8;    // subcells per tile
+const RUN = 1;    // horizontal subcells / tick
+const CLIMB = 1;  // vertical subcells / tick on ladders
+const FALL = 1;   // vertical subcells / tick in the air
+
+const DIG_REFILL = 150;    // ticks a dug hole stays open
+const DIG_WARN = 45;       // ticks before refill that the brick starts reforming
+const DIG_POSE = 8;        // ticks the dig animation shows
+const GUARD_SKIP = 4;      // guards sit out 1 tick in this many (→ ~0.75x speed)
+const GUARD_INHOLE = 56;   // ticks a guard sits settled in a hole
+const GUARD_CLIMB = 16;    // ... then this many ticks hauling itself back out (half-speed rise)
+const GUARD_REBORN = 12;   // ticks a dead guard waits before dropping back in
+const SPAWN_GRACE = 48;    // ticks after (re)spawn a guard can't kill the runner
+
+const ck = (x, y) => `${x},${y}`;
+const sign = n => n < 0 ? -1 : (n > 0 ? 1 : 0);
+
+function createState(level) {
+  const exitSet = {};
+  for (const c of level.exitCells) exitSet[ck(c.x, c.y)] = true;
+  const goldSet = {};
+  for (const c of level.gold) goldSet[ck(c.x, c.y)] = true;
+  const guards = level.guardStarts.map((gs, i) => ({
+    id: i,
+    px: gs.x * SUB, py: gs.y * SUB,
+    spawnX: gs.x, spawnY: gs.y,
+    face: 1, hdir: 0, vdir: 0,
+    onLadder: false, onRope: false, falling: false,
+    inHole: false, climbing: false, holeClock: 0, holeX: 0, holeY: 0,
+    skipHole: null,
+    dead: false, rebornClock: 0,
+    carrying: false, frame: 0,
+  }));
+  return {
+    w: level.width, h: level.height,
+    tiles: level.tiles.map(row => row.slice()),
+    exitCells: level.exitCells, exitSet, goldSet,
+    gold: level.gold.slice(), goldTotal: level.gold.length,
+    goldLeft: level.gold.length,   // still lying in the level
+    goldCarried: 0,                // in a guard's hands
+    revealed: level.gold.length === 0,
+    status: 'playing',             // "playing" | "won" | "dead"
+    tick: 0, tilesRev: 0, holes: [],
+    events: [],
+    guards,
+    player: {
+      px: level.playerStart.x * SUB, py: level.playerStart.y * SUB,
+      spawnX: level.playerStart.x, spawnY: level.playerStart.y,
+      face: 1, hdir: 0, vdir: 0,
+      moving: false, onRope: false, onLadder: false, falling: false,
+      digging: 0, frame: 0, grace: SPAWN_GRACE,
+    },
+  };
+}
+
+function rawTile(s, tx, ty) {
+  if (ty < 0 || tx < 0 || tx >= s.w || ty >= s.h) return T.SOLID;
+  return s.tiles[ty][tx];
+}
+
+// Effective tile for movement queries (folds in the revealed exit ladder).
+function tileAt(s, tx, ty) {
+  if (ty < 0) return T.EMPTY;
+  if (tx < 0 || tx >= s.w || ty >= s.h) return T.SOLID;
+  if (s.revealed && s.exitSet[ck(tx, ty)]) return T.LADDER;
+  return s.tiles[ty][tx];
+}
+
+const solid = t => t === T.BRICK || t === T.SOLID;
+const standable = t => t === T.BRICK || t === T.SOLID || t === T.LADDER;
+
+function guardAt(s, tx, ty, skipId) {
+  for (const g of s.guards) {
+    if (g.id === skipId || g.dead) continue;
+    if (Math.round(g.px / SUB) === tx && Math.round(g.py / SUB) === ty) return g;
+  }
+  return null;
+}
+
+// A guard that has fully settled into a dug hole — its head is firm footing:
+// the runner can run straight over the top of it.
+function guardSettledInHoleAt(s, tx, ty) {
+  for (const g of s.guards) {
+    if (g.dead || !g.inHole || g.climbing) continue;
+    if ((g.px % SUB) !== 0 || (g.py % SUB) !== 0) continue;
+    if (g.holeX === tx && g.holeY === ty) return true;
+  }
+  return false;
+}
+
+// ---- shared physics --------------------------------------------------------
+// Advance one actor by one tick given a movement intent. `who` is "player" or
+// "guard" (guards are blocked by each other and can't leave a hole normally).
+function physics(s, a, intent, who) {
+  a.moving = false;
+  a.falling = false;
+  const xa = (a.px % SUB) === 0;
+  const ya = (a.py % SUB) === 0;
+  if (!xa) {
+    a.px += a.hdir * RUN;
+    a.moving = true;
+    if ((a.px % SUB) === 0) a.hdir = 0;
+    return;
+  }
+  if (!ya && a.vdir !== 0) {
+    a.py += a.vdir * CLIMB;
+    a.moving = true;
+    if ((a.py % SUB) === 0) a.vdir = 0;
+    return;
+  }
+
+  const tx = a.px / SUB;
+  const ty = Math.floor(a.py / SUB);
+  const grid = (a.py % SUB) === 0;
+  const here = grid ? tileAt(s, tx, ty) : T.EMPTY;
+  const below = tileAt(s, tx, ty + 1);
+  const onLadder = grid && here === T.LADDER;
+  const onRope = grid && here === T.ROPE;
+  let footing = grid && standable(below);
+  // a guard also rests on the head of another guard
+  if (who === 'guard' && grid && !footing && guardAt(s, tx, ty + 1, a.id)) footing = true;
+  // a guard that just climbed out steps over that hole instead of falling back in
+  if (who === 'guard' && grid && !footing && a.skipHole === ck(tx, ty + 1)) footing = true;
+  // the runner can run across a guard settled in a hole
+  if (who === 'player' && grid && !footing && guardSettledInHoleAt(s, tx, ty + 1)) footing = true;
+  const supported = footing || onLadder || onRope;
+  a.onLadder = onLadder;
+  a.onRope = onRope;
+
+  if (!supported) {
+    a.px = Math.round(a.px / SUB) * SUB;
+    a.py += FALL;
+    a.moving = true;
+    a.falling = true;
+    return;
+  }
+
+  // climb up
+  if (intent.up && here === T.LADDER && !solid(tileAt(s, tx, ty - 1))
+      && !(who === 'guard' && guardAt(s, tx, ty - 1, a.id))) {
+    a.vdir = -1;
+    a.py += a.vdir * CLIMB;
+    a.moving = true;
+    if ((a.py % SUB) === 0) a.vdir = 0;
+    return;
+  }
+  // climb / step down
+  if (intent.down) {
+    const d = tileAt(s, tx, ty + 1);
+    if ((here === T.LADDER || d === T.LADDER) && !solid(d)
+        && !(who === 'guard' && guardAt(s, tx, ty + 1, a.id))) {
+      a.vdir = 1;
+      a.py += a.vdir * CLIMB;
+      a.moving = true;
+      if ((a.py % SUB) === 0) a.vdir = 0;
+      return;
+    }
+    if (onRope) { a.py += FALL; a.moving = true; a.falling = true; return; }
+  }
+
+  const dir = intent.left ? -1 : (intent.right ? 1 : 0);
+  if (dir !== 0) {
+    a.face = dir;
+    const ahead = tileAt(s, tx + dir, ty);
+    const blockedByGuard = who === 'guard' && guardAt(s, tx + dir, ty, a.id);
+    if (!solid(ahead) && !blockedByGuard) {
+      a.hdir = dir;
+      a.px += dir * RUN;
+      a.moving = true;
+      if ((a.px % SUB) === 0) a.hdir = 0;
+    }
+  }
+}
+
+// ---- digging --------------------------------------------------------------
+function tryDig(s, hx, hy, sideX, sideY) {
+  if (hx < 0 || hx >= s.w || hy < 0 || hy >= s.h) return false;
+  if (s.tiles[hy][hx] !== T.BRICK) return false;          // only real brick
+  if (solid(tileAt(s, sideX, sideY))) return false;       // need a clear space beside the digger
+  if (solid(tileAt(s, hx, hy - 1))) return false;         // and clear above the target
+  for (const h of s.holes) if (h.x === hx && h.y === hy) return false;
+  s.tiles[hy][hx] = T.EMPTY;
+  s.tilesRev++;
+  s.holes.push({ x: hx, y: hy, timer: DIG_REFILL });
+  s.events.push('dig');
+  return true;
+}
+
+function updateHoles(s) {
+  for (let i = s.holes.length - 1; i >= 0; i--) {
+    const h = s.holes[i];
+    h.timer--;
+    if (h.timer > 0) continue;
+    s.tiles[h.y][h.x] = T.BRICK;
+    s.tilesRev++;
+    s.holes.splice(i, 1);
+    // crush whatever is standing in the hole
+    const p = s.player;
+    if (Math.round(p.px / SUB) === h.x && Math.round(p.py / SUB) === h.y) s.status = 'dead';
+    for (const g of s.guards) {
+      if (g.dead) continue;
+      if (Math.round(g.px / SUB) === h.x && Math.round(g.py / SUB) === h.y) killGuard(s, g);
+    }
+  }
+}
+
+// ---- guards --------------------------------------------------------------
+function killGuard(s, g) {
+  if (g.carrying) dropGold(s, Math.round(g.px / SUB), Math.round(g.py / SUB));
+  g.dead = true;
+  g.carrying = false;
+  g.inHole = false;
+  g.climbing = false;
+  g.skipHole = null;
+  g.rebornClock = GUARD_REBORN;
+  s.events.push('guardDie');
+}
+
+function respawnGuard(s, g) {
+  // drop back in from the top, near the guard's original column
+  let col = g.spawnX;
+  for (let scan = 0; scan < s.w; scan++) {
+    const c = (scan % 2 === 0) ? col + (scan >> 1) : col - (scan >> 1) - 1;
+    if (c < 0 || c >= s.w) continue;
+    if (!solid(rawTile(s, c, 0)) && !guardAt(s, c, 0, g.id)) { col = c; break; }
+  }
+  g.px = col * SUB; g.py = 0;
+  g.hdir = g.vdir = 0;
+  g.dead = false; g.inHole = false; g.climbing = false; g.holeClock = 0;
+  g.skipHole = null;
+}
+
+function placeGold(s, x, y) {
+  s.goldCarried = Math.max(0, s.goldCarried - 1);
+  if (s.goldSet[ck(x, y)]) return;          // already a coin here — merge
+  s.goldSet[ck(x, y)] = true;
+  s.gold.push({ x, y });
+  s.goldLeft++;
+}
+
+function dropGold(s, x, y) {
+  // let the freed gold settle onto the nearest floor at/below (x,y)
+  let ty = y;
+  while (ty < s.h - 1 && !standable(rawTile(s, x, ty + 1)) && rawTile(s, x, ty) === T.EMPTY) ty++;
+  while (ty > 0 && solid(rawTile(s, x, ty))) ty--;
+  placeGold(s, x, ty);
+}
+
+// A guard coughs up the coin it was carrying when it drops into a hole. It
+// lands on the lip the runner would sprint across — a window to pinch it —
+// or in the pit itself if the lip is taken.
+function coughGold(s, g) {
+  if (!g.carrying) return;
+  for (const [x, y] of [[g.holeX, g.holeY - 1], [g.holeX, g.holeY]]) {
+    if (y < 0 || solid(rawTile(s, x, y)) || s.goldSet[ck(x, y)]) continue;
+    g.carrying = false;
+    placeGold(s, x, y);
+    s.events.push('cough');
+    return;
+  }
+}
+
+function guardIntent(s, g) {
+  const out = { up: false, down: false, left: false, right: false };
+  const gx = Math.round(g.px / SUB), gy = Math.round(g.py / SUB);
+  const p = s.player;
+  const pxT = Math.round(p.px / SUB), pyT = Math.round(p.py / SUB);
+  const here = tileAt(s, gx, gy);
+  if (pyT < gy) {
+    if (here === T.LADDER && !solid(tileAt(s, gx, gy - 1))) { out.up = true; return out; }
+  } else if (pyT > gy) {
+    const d = tileAt(s, gx, gy + 1);
+    if (d === T.LADDER) { out.down = true; return out; }
+    if (here === T.ROPE && !standable(d)) { out.down = true; return out; }
+  }
+  const dir = bestDir(s, gx, gy, pxT, pyT);
+  if (dir < 0) out.left = true;
+  else if (dir > 0) out.right = true;
+  return out;
+}
+
+// Scan the guard's row both ways for the nearest column offering a route
+// toward the player's row; head the shorter way.
+function bestDir(s, gx, gy, px, py) {
+  if (py === gy) return sign(px - gx);
+  const wantDown = py > gy;
+  let bestDist = 1e9, bestD = sign(px - gx) || 1;
+  for (const d of [-1, 1]) {
+    for (let dist = 1; dist < s.w; dist++) {
+      const cx = gx + d * dist;
+      if (cx < 0 || cx >= s.w) break;
+      const cell = tileAt(s, cx, gy);
+      if (solid(cell)) break;
+      const floor = tileAt(s, cx, gy + 1);
+      const walkable = standable(floor) || cell === T.LADDER || cell === T.ROPE;
+      if (wantDown) {
+        if (tileAt(s, cx, gy + 1) === T.LADDER || !standable(floor)) {
+          if (dist < bestDist) { bestDist = dist; bestD = d; }
+          if (!standable(floor)) break; // a gap: guard would fall here anyway
+        }
+      } else {
+        if (cell === T.LADDER && !solid(tileAt(s, cx, gy - 1))) {
+          if (dist < bestDist) { bestDist = dist; bestD = d; }
+        }
+      }
+      if (!walkable) break;
+    }
+  }
+  return bestD;
+}
+
+function stepGuard(s, g) {
+  if (g.dead) {
+    if (--g.rebornClock <= 0) respawnGuard(s, g);
+    return;
+  }
+  const gx = Math.round(g.px / SUB), gy = Math.round(g.py / SUB);
+  const aligned = (g.px % SUB) === 0 && (g.py % SUB) === 0;
+
+  // forget a hole this guard has already escaped once it is gone or well behind
+  if (g.skipHole) {
+    const [hX, hY] = g.skipHole.split(',').map(Number);
+    const live = s.holes.some(h => h.x === hX && h.y === hY);
+    if (!live || Math.abs(gx - hX) > 2 || Math.abs(gy - hY) > 2) g.skipHole = null;
+  }
+
+  // in a hole: sit settled, then haul out over GUARD_CLIMB ticks
+  if (g.inHole) {
+    g.holeClock--;
+    if (g.holeClock > GUARD_CLIMB) return;        // settled — runnable-over
+    g.climbing = true;                            // clawing out — lethal again
+    const { holeY: hy, holeX: hx } = g;
+    if (!solid(tileAt(s, hx, hy - 1))) {
+      g.py -= 0.5;                                // haul straight up out of the pit, half-speed
+      if (g.py <= (hy - 1) * SUB) {
+        g.py = (hy - 1) * SUB; g.inHole = false; g.climbing = false;
+        g.skipHole = ck(hx, hy);                  // won't drop into this one again
+      }
+    } else {
+      const outX = hx + (g.face || 1);
+      if (!solid(tileAt(s, outX, hy)) && !solid(tileAt(s, outX, hy - 1))) {
+        g.px = outX * SUB; g.py = (hy - 1) * SUB;
+      }
+      g.inHole = false; g.climbing = false;
+      g.skipHole = ck(hx, hy);
+    }
+    return;
+  }
+
+  physics(s, g, aligned ? guardIntent(s, g) : {}, 'guard');
+
+  // landed in an open hole?
+  const ngx = Math.round(g.px / SUB), ngy = Math.round(g.py / SUB);
+  if ((g.px % SUB) === 0 && (g.py % SUB) === 0) {
+    for (const h of s.holes) {
+      if (h.x === ngx && h.y === ngy) {
+        if (g.skipHole === ck(ngx, ngy)) break;   // already climbed out of this one
+        g.inHole = true;
+        g.climbing = false;
+        g.holeClock = GUARD_INHOLE + GUARD_CLIMB;
+        g.holeX = ngx;
+        g.holeY = ngy;
+        coughGold(s, g);                          // drop the coin for the runner to grab
+        s.events.push('guardHole');
+        break;
+      }
+    }
+    // pick up gold
+    if (!g.carrying && s.goldSet[ck(ngx, ngy)]) {
+      delete s.goldSet[ck(ngx, ngy)];
+      s.gold = s.gold.filter(gg => !(gg.x === ngx && gg.y === ngy));
+      s.goldLeft--;
+      s.goldCarried++;
+      g.carrying = true;
+      s.events.push('guardGold');
+    }
+  }
+  if (g.moving && !g.falling) g.frame = (g.frame + 1) & 1023;
+}
+
+// ---- main tick ----------------------------------------------------------
+function tick(s, input) {
+  if (s.status !== 'playing') return s;
+  s.tick++;
+  const p = s.player;
+  if (p.digging > 0) p.digging--;
+  if (p.grace > 0) p.grace--;
+
+  const xa = (p.px % SUB) === 0;
+  const ya = (p.py % SUB) === 0;
+  const tx = p.px / SUB;
+  const ty = Math.floor(p.py / SUB);
+  const grid = (p.py % SUB) === 0;
+  const here = grid ? tileAt(s, tx, ty) : T.EMPTY;
+  const footing = grid && standable(tileAt(s, tx, ty + 1));
+
+  // dig — when aligned and braced: on firm footing OR holding a ladder (so
+  // you can carve the brick beside a ladder), but never while on a rope
+  if ((input.digLeft || input.digRight) && xa && ya
+      && (footing || here === T.LADDER) && here !== T.ROPE) {
+    const dx = input.digLeft ? -1 : 1;
+    if (tryDig(s, tx + dx, ty + 1, tx + dx, ty)) {
+      p.face = dx;
+      p.digging = DIG_POSE;
+      finishPlayer(s);
+      stepGuards(s);
+      updateHoles(s);
+      checkDeath(s);
+      return s;
+    }
+  }
+
+  physics(s, p, p.digging > 0 ? {} : input, 'player');
+  finishPlayer(s);
+  stepGuards(s);
+  updateHoles(s);
+  checkDeath(s);
+  return s;
+}
+
+function stepGuards(s) {
+  for (const g of s.guards) {
+    if (!g.dead && !g.inHole && (s.tick % GUARD_SKIP === 0)) continue; // slower than the runner
+    stepGuard(s, g);
+  }
+}
+
+function finishPlayer(s) {
+  const p = s.player;
+  if ((p.px % SUB) === 0 && (p.py % SUB) === 0) {
+    const key = ck(p.px / SUB, p.py / SUB);
+    if (s.goldSet[key]) {
+      delete s.goldSet[key];
+      s.goldLeft--;
+      s.gold = s.gold.filter(g => ck(g.x, g.y) !== key);
+      s.events.push('gold');
+    }
+  }
+  if (s.goldLeft <= 0 && s.goldCarried <= 0) s.revealed = true;
+  if (p.moving && !p.falling) p.frame = (p.frame + 1) & 1023;
+  if (s.revealed && p.py <= 0) { p.py = 0; s.status = 'won'; }
+}
+
+function checkDeath(s) {
+  if (s.status !== 'playing') return;
+  const p = s.player;
+  if (p.grace > 0) return;              // brief invulnerability after (re)spawn
+  for (const g of s.guards) {
+    if (g.dead) continue;
+    if (Math.abs(g.px - p.px) < SUB && Math.abs(g.py - p.py) < SUB) {
+      s.status = 'dead';
+      return;
+    }
+  }
+}
+
+const LEVEL_TEXTS = [
+"                  S         \n    $             S         \n#@#@#@#H#######   S         \n       H----------S    $    \n       H    ##H   #######H##\n       H    ##H          H  \n     0 H    ##H       $0 H  \n##H#####    ########H#######\n  H                 H       \n  H           0     H       \n#########H##########H       \n         H          H       \n       $ H----------H   $   \n    H######         #######H\n    H         &  $         H\n############################",
+"   $                       H\nH@@#@@H           $        H\nH     H    H#########H $   H\nH $ 0 H    H         H####XH\nH#@#@#H    H         H     S\nH     H----H------  0H     S\nH     H    H     H###@@@@@@H\nH     H    H  $  H         H\nH   0 H $  H#####H         H\n@###@##@##@H         H###H##\n@###@      H         H   H  \n@$  @      H   ------H   H $\n########H###@@@@     H  ####\n        H            H      \n        H   &        H      \n############################",
+"                           S\n----------    $            S\nH $      H##########H      S\n#####H   H          H@@@@@@@\n     H 0 H     $    H       \n     H######H#####H##       \n  $  H      H     H  --     \n####H#      H  0  H    --   \n    H    H######H##      --$\n    H----H      H  0       #\n    H       H#########H     \n    H       H#########H     \n###H##########   $   #####H#\n###H########## H###H #####H#\n   H      &    H###H   $  H \n############################",
+"S                           \nS-----------                \nH     H     # $ #     H     \nH $  HHH  $ ##### $  HHH  $ \nH HH  H  HH       HH  H  HH \nH H HHHHH H       H HHHHH H \nH H  $0$  H   H   H  $0$  H \nH  H#####H   HHH   H#####H  \nH   HHHHH HH  H  HH HHHHH   \nH         H HHHHH H         \nH    $    H  $0$  H     $   \nH######H   H#####H  H#######\nH      H    HHHHH   H       \nH      H            H       \nH      H       $  & H       \n############################",
+"         S                  \n         S       $      0   \n###      S      ####H#######\n  ##     S     ##   H       \n   ##    S    ##    H       \n$0 ###   S  $###    H   $   \n##H####  S  ####H###H#######\n  H   ## S ##   H           \n  H$0  ##H##    H     $     \nH###H    H     #H##H###     \nH   H              H        \nH   H    $     0   H        \nH   H#######H######H#####H##\nH           H            H  \nH           H  &         H  \n############################",
+"##################S#########\n# $               S# 0 $   #\n#X###H####H   $   S#######H#\n#X###H############## ###  H#\n#    H  $ 0     #### ###  H#\n#H#########H######## ###  H#\n#H   ######H#####$$# ###$ H#\n#H   ######H##############H#\n#H   #    $H    $  0   $ #H#\n#H   ###H#######H#######H#H#\n#H  $###H       H#######H#H#\n#H##X#  H    &  H  ##   H#H#\n#H##X#H#####H########$$ H#H#\n#H##X#H#####H######$######H#\n#H0   H##$##H    $  0     H#\n############################",
+"  S                         \n  S                 --------\n  S          0      H      H\n#####H#    #H###   0H    $ H\n     H      H    ###H#######\n  0  H   $  H       H       \n#####H####  H       H       \n     H      H       H       \n  $  H   $  H       H       \n##H############H    H #### H\n  H            H $  H #### H\n  H  $         H----H # $# H\n#######H            H #####H\n       H            H      H\n       H &        $ H  0   H\n############################",
+"           S    S           \n           S    S           \n   $ 0   H#S    S#H   0 $   \nH#####H--H#S    S#H--H#####H\nH#   #H   #S    S#   H#   #H\nH#   #H   #S    S#   H#   #H\nH# $ #H   #S    S#   H# $ #H\nH#####H   #S    S#   H#####H\nH#   #H   #S    S#   H#   #H\nH#   #H---#H####H#---H#   #H\nH#   #   H#H    H#H   #   #H\nH#0$ #   H#H  $0H#H   # $0#H\nH##X##   H#@@@@@@#H   ##X##H\nH     X  H        H  X     H\nH      X0H    &   H X      H\n############################",
+"S                           \nS---------------------------\nH# 0   #             #     #\nH #####               ##### \nH # ###               #$### \nH ##### 0    0      0 ##### \nH ### #X################# # \nH #####X### $## $########H# \nH #####X#################H# \nH #####X#################H# \nH #####X####    #########H# \nH #####X####    #########H# \nH #####X####   $H########H# \nH           ####H--------H  \nH          @@@@             \nH      &  @@@@      0       ",
+"          $              S  \n        H#######  $      S  \n    $   H      ######    S  \n##########H         $    S  \n          H######S#####H##  \n0         H      S     H    \n##########H      S 0   H   $\n##########H#######@@   H####\n##########H            H    \n##########H       $ ---H    \n##      ##H       ##   H    \n##  $$  ##H     $      H    \n###########H#######H   H    \n           H       ########H\n    $    & H               H\n############################",
+"       H                    \n 0$    H                 $0 \nH##0$  H               $0##H\nH  ##  H####SH#####H   ##  H\nH           HH$    H       H\nH           $HH    H       H\nH           HH$            H\nH           $HH            H\nH           HH$            H\nH           $HH            H\nH           HH$            H\nH           $HH            H\nH           HH$            H\nH           $HH            H\nH       &   HH$            H\nH    H################H    H",
+"      $     $           H   \nH#################H     H   \nH             $   H-----H  $\n#########H#########     H###\n########HH              H   \n#######HH-------H       H   \n#$ $##HH      0 H  $  0 H  $\n#####HH     H####@@@####H###\n     H      H           H   \n     H      H           H   \n    0H   $  H-----------H  $\nH###########H  $     $  H###\nH           H ######### H   \nH           H           H   \nH      $    H    & $    H   \n############################",
+"            0          0    \nXHXHXHXHXHXHXHXHXHXHXHXHXHXS\nXHXHXHXHXHXHXHXHXHXHXHXHXHXS\n$H#H H#H$H#H H#H$H#H H#H$H#S\nXH#HXH#HXH#HXH#HXH#HXH#HXH#S\nXH#HXH#HXH#HXH#HXH#HXH#HXH#S\nXH#HXH#HXH#HXH#HXH#HXH#HXH#S\n H#H$H#H H#H$H#H H#H$H#H H#S\nXH#HXH#HXH#HXH#HXH#HXH#HXH#S\nXH#HXH#HXH#HXH#HXH#HXH#HXH#S\n$H H H H H H H H H H H H H#S\nH##########################S\nH         $ 0 $   $ 0      S\nH@@@@@@@@@@@@@@@@@@@@@@@@@@S\nH$       &                $S\n############################",
+"  H   0    -   0-H    H-   $\n -H   -H-   -  - H-   H -  H\n- H  - H -    -  H -  H  - H\n$ H -  H  -  -   H  -$H   -H\n  H-  -H   --    H$  -H    H\nH-   - H-  --  - H------ -  \nH -   -H  -$ -   H  -   H - \nH- -   H$--H  -  H     -H  -\nH - -  H-- H   - H    - H  -\nH- $ -0H-  H -  -H-  -  H  -\nH -H  -    H   -   -    H  -\nH- H   -   H  - -   -   H  -\nH -H -  -  H$-   -   -  H $-\nH- H   - - H- -  $-   - H - \nH -H  -   -H     - - - -H-  \n   H     $     $&       H   ",
+"S                          S\nS     $ 0  $     $  0 $    S\nSSSS########H   H########SSS\n            H   H           \n       H#############H      \n$  0  $H     $ $     H$ 0  $\n#######H $ $#####$ $ H######\n       H ####   #### H      \n    $  H      $      H $    \n  H######################H  \n  H           &          H  \n  H $    $H#######H$   $ H  \n##########H       H#########\n          H       H         \n  $       H       H      $  \n#@#@#@#@#@#@#@#@#@#@#@#@#@#@",
+"                         S  \n                    &     S \n   X####HH######HHHHH      S\n         H   #  H         S \n    $     H H#  H        S  \n    #$     HH#  H       S   \n   ###$     H#  H      S    \n  #####$    H#  H     S     \n########    H#  H      S    \n $#####     H#  H       S   \n   ###      H#  H        S  \n    #       H#  H         S \n       0    H#  H   0      S\n H##############X######### S\n ###############         H#S\n################   $$$$$$H##",
+"S                          S\nS                          S\nS         0                S\nH###X######################H\nH###X######################H\nH   $   ##--------##       H\nH       $#H    0 $##    0  H\nH  ###  ##H ########  #####H\nH  #$#  ##H       ##  ##$##H\nH   &   ##H       ##  #####H\nH  ###  ########HH##  ##$##H\nH  ###  ########HH##  #####H\nH  ###  ##      H ##       H\nH  ###  ##     $H ##    $  H\n##########H#########H#######\n#######  $H###### $ H#######",
+"   S                        \n   S      $         $      $\nHX#H    H###H     H###H#  #H\nH  ######   H#####H   H  $ H\nH$ 0        H     H   #### H\nHX####         ###H#       H\nH @####       ##        H# H\nH @#####     ##       H#H  H\nH @###########    $   H   ##\nH @###########   ###  H     \nH @    ### ###        H   0$\nH @  $ ## $ ##     0  H   ##\nH @H###########H######H   ##\nH  H           H      H   ##\nH  H       &          H   ##\n############################",
+"            H##H            \n          0$H##H$0          \n          H######H          \n         $H######H$         \n        H##########H        \n      0$H##########H$0      \n      H##############H      \n     $H   $$$$$$$$   H$     \n    H##################H    \n   $H##################H$   \n  H######################H  \n  H######################H  \n  H                      H  \n  H                      H  \n  H          &           H  \n############################",
+"             0$             \n           ########H   0 $  \n       0 $         H#H#####H\n     $#####H       H H     H\n###X###    H-------H H$    H\n           H       H #######\n $         H       H        \n###H#######H       H--------\n$  H   0   H    $  H       $\n#########  ########H    ####\n       $   $       H        \n#####H###X###H  $  H   $    \n     H       ##############H\n     H                     H\n     H $   &      $        H\n############################",
+"@@@@@@@@@@@@@@@@@@@@@@@@@@S#\nH----------------------HSSS#\nH  H     ##  0   $     HS$ #\nH  H #####################H#\nH  H ###            $     H#\nH  H   # ###################\nH  H  H#   $  # $ # $ # $  #\nH  H  H##H##################\nH  H--H  H##### #####      #\nH  H  H  H    # $#     0   #\nH  H  H  H--H ####H--#######\nH  H  H  H  H     H  #######\nH  H  H  H  H--H  H  #######\nH  H  H  H  H  H #H### $$$ #\nH  H& H  H 0H  H  H###H#####\n##################H $$H#####",
+"       $    $               \n$$################H         \n##          $  $  H         \n         H########H  $   $  \n         H        H######## \n    $ 0$ H                  \n   H######H------     $     \n   H      H      H#########H\n $ H      H      H         H\n###H    0 H  0 $ H       $ H\n      H###H######H    H#####\n      H--------    $  H     \n    $ H$       H######H   $ \n#######H       H      H#####\n       H       H            \n       H  $  & H      $     ",
+"   @@@@@@@@@           S    \n  @         @          S @@ \n @   $$ 0    #H        S @@ \n@@##H########@@H    0  S$@@ \n@###H###########H##@@@#H@@@@\n@##HHH#-------#HHH#----H---H\n@##H H#  $    #H H# $    $ H\n@##H H#  &    #H H#        H\n@##H$H####H####H$H#@      @H\n@#########H################H\n@      ##HHH##  $    $   $ H\n@------#HH HH--------------H\n@ $    #H   H            0 H\n@       H   H  ########### H\n@@@@    H   H ### $##  $ ##H\n@######@H$ $H  #############",
+"                S           \n               SS           \n              SS            \n             SS             \n            SS              \n            S               \n          H##H              \n          H##H$             \n       H#######H  0         \n #H  0 H# $ $ #H #H#H       \n  ###H############H###H     \n   ## $  #### $   H$  ##H   \n    ####H  $ ###H H##H #H   \n     #$#H###H $ H H$#H$#H   \n  0   ##################H & \n@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+"    @     @     @         S@\n    @     @     @   $     S@\n    @X####@     @####  ###S@\n###         ###H0  $     $S@\n###########H   H######## #H@\n       &   H ##H#   $    #H@\n#H#########H $#H# #####H #H@\n#--------##H ##H# #    H #H@\n#  #  # $##H   HH # ###H #H@\n#  #  #  #HH####H##$###H #H@\n#  # $#  #H#      # ###H  H@\n#  ####  #H# #### #    H#HH@\n#H##  ##HHH# #$## #######H @\n#H   @@#HH##   #  ##$    H#@\n#H   @   H##X####X#######H#@\n#H###    H     0         H @",
+"                          S \n     0                    S \nH##########H  0  $     $  S \nH          H#####H   ###H###\nH $      $ H    @H      H   \nH #  ### # H $$ @H    0 H   \nH # ###  # H @@ @#########@@\nH #  ### # H @@           @$\nH # ###  # H @-------  $  @H\nH #$ ### # H @$      ####H@H\nH #####  # H @@          H H\nH ######## H @@    $     H##\nH          H @@ ######   H  \nH@@@@@@@@#@@@@@          H  \nH             &          H  \n############################",
+"S                          S\nS      &            0      S\nS   @#H#@----------@#H#@   S\nS   @$H @ $      $ @ H @   S\nS @## H ##@      @## H$##@ S\nSS@$  H  $@ $   $@ $ H #$@SS\n@S### H   ##@  @#####H # #S@\n@     H     @ $@$    H #  $@\n@     H#####@H#@##  $H ## #@\n@ $ 0 H   0  H     ##H     @\n@H####H   @##H###@   H   #H@\n H@ $ H   #  H $ #   H  0@H \n H@## H ###  H   ### H ##@H \n H $@ H @    H    $@ H @$ H \n H   ###     H      ###   H \n############################",
+"             S              \n-----------  S              \n  $    $ @H  S $            \n#########@@@@@@@H  $H@H     \n#@#@#@#@@@@@   @@@@@@@H     \n          @@  $      @H 0$  \n--------H @@#####H   @@####H\n        H @@     H0    ####H\n        H @@ ########H ####H\n $    $ H @@ #      #H ####H\n###0  # H @@ #   $  #H ##$#H\n####### H @@ ########H ## #H\n        H    #  $   #H    #H\n############## H##H #######H\n          &    H $H        H\n############################",
+"  0 -- -             0      \n####  H   -         ##H     \n####  H ## -   0   -##H     \n#$$#  H ##- #######  -H     \n####  H     ####### H H###  \n      H---  ####### H  #$#  \n    -     H ####### H  ###  \n     #### H ##$$$## H       \n   - #### H ####### H       \n###- #$$# H-     - -H       \n#$#  #### H -   - H  ####   \n###       H   &   H  ####   \n          H  ###  H  #$$#   \n   ##     H  #$#  H  ####   \n   ##     H  #X#  H         \n          H       H         ",
+"@                          S\n@     $$$$0 0 0      &     S\n@##########X###############H\n                           H\n    @ $  $       $      $@ H\n    @#######X#######X####@ H\n                           H\n      @  $    $     $  @   H\n      @###X######X#####@   H\n                           H\n       @  $     $    $@    H\n      @@##############@    H\n                           H\n                           H\n$$$$   0          0     H@ H\n##########@@@@@@#######@@@ H",
+"             S              \n             S              \n$            SS            $\n#H H----------S---------H H#\n##HH 0                $ HH##\n###H H------ ---------H H###\n####HH $              HH####\n####XH H------ -----H0HX####\n####X#HH          $ HH#X####\n####X##H H--- ----H H##X####\n####X###HH $      HH###X####\n####X####H H-- -H H####X####\n####X#####HH    HH#####X####\n####X######H    H######X####\n####X#######H&$H#######X####\n####0       H##H        ####",
+"                            \n###S####         ------ 0   \n   S --  0            @@@@@H\n   H#  #####H######---   # H\nH####  #$---H-----#   ####H#\nH      ####   ###H#   #$  H \nH      #----H----H#   #-  H \nH &#   #H$#$H$#H$H#   #   H$\n#H##   ############   ##H###\n H    $#     $    #     H   \n H    ##   ###H   #     H   \n H  $# #      H   #$  H#####\n H  #  #   $  H   ##  H     \n H$#   # H######H # #$H     \n H#  $ # H#  $ #H    #H     \n############################",
+"#####S################# ####\n    #S# -------            #\nS##S S# #$   #H#         0 #\nS ##### ######H#####$ #H####\n#S    $---####H########H# ##\n#######   #  #H### ####H# ##\n       0     #H### ## #H#$ #\nH#######H#H$ #H### ## #H####\nH       H#####H###$ # #H## #\nH         ####H###### #H##$#\nH       #     H        H   #\nH###H####H#@#@#@#@#@#@#H#@#@\nH###H####H######  #####H#@#@\nH   H    H#######  ####H    \nH########H########$ #######H\nH&       H $ ######  0     H",
+" --------$$######$$-------- \nH       $###HHHH###$       H\nH      $##HHH00HHH##$      H\nH      ##HH      HH##      H\nH     $#HH        HH#$     H\nH     ##H$        $H##     H\nH     #HH$        $HH#     H\nH     #H$$        $$H#     H\nH     #HH$        $HH#     H\nH     ##H$        $H##     H\nH      #HH$      $HH#      H\nH      #XHH$$  $$HHX#      H\nH       X#HHH$$HHH#X       H\nH        ###HHHH###        H\nH&      0  ######  0       H\n#########H        H#########",
+"S            ##            S\nS            @@            S\nS $       $  ##  $       $ S\n@#@#@#@#@#@#H@@H#@#@#@#@#@#@\n   $     $  H##H  $     $   \nH@#@#@#@#@#@#@@#@#@#@#@#@#@H\nH   $   $    ##    $   $   H\n@#@#@#@#@#@#H@@H#@#@#@#@#@#@\n    $0 0$   H##H   $0 0$    \nH@#@#@#@#@#@#@@#@#@#@#@#@#@H\nH  $     $   ##   $     $  H\n@#@#@#@#@#@#H@@H#@#@#@#@#@#@\n  $       $ H##H $       $  \nH@#@#@#@#@#@#@@#@#@#@#@#@#@H\nH            &             H\n#@#@#@#@#@#@#@#@#@#@#@#@#@#@",
+"    $    $     $       0$   \nH######H### #####H### #####H\nH      H         H         H\n H      H  -    H         H \nH      H  - -    H         H\n H      H-   -  H --------H \nH------H      -  H         H\n    0   H-     -H         H \n###### H  -   -  H    0$ $ H\n## ###  H  - -  H    -###@@@\n $   $ H    -    H   -###@@@\n##X###  H  - -  H    -###@@@\n##X# # H  -   -  H   -##$$@@\n  $ $   H-     -H    -@@@@@@\n###### H    $ &  H $  @@@@@@\n############################",
+"S                           \nS      0                    \nS##########@@@@@@#@@@@#@@@@H\n$                     H    H\n##         @   $    $---$  H\n#####HH#HH########  #   #  H\n    #HH HH# @@####     0   H\n    #HH$HH# @ #### ###H####H\n    ####### @$###     H    H\n                      H    H\n       &       #H#####H@@@@H\n##H########H### H $$  H    H\n  H        H    H @@     ##H\n  H##$#    H  ### @@###### H\n  H####   0H   $  @@       H\n##################@@####@@@@",
+"S                          S\nS                          S\n######H####H0 0H####H#######\n -    H    H@H@H    H     - \nH #####      H   $  ###### H\nH #####  #HHHHHHH#  ###### H\nH ###$#  #H@@@@@H#  ##$### H\nH #####  #HHHHHHH#  ###### H\nH         -------          H\nH 0   H      @      H    0 H\nH@@@@@H    $@@@$    H@@@@@@H\nH     H    @@@@@    H      H\nH#####H   @@@@@@@   H######H\nH     H $@@@@@@@@@$ H      H\nH@@@@@H @@@@@@@@@@@ H@@@@@@H\n$     H@@@@@@@@@@@@@H  &   $",
+"###  S ##    ##    ## S  ###\n#### S#### 0#### 0####S ####\nH  ##H#  ##H#  #H##  #H##  H\nH   #H--H #H   $H# H--H#   H\nH 0####$H####HH####H$#### &H\nH###  ##H#  #H##  #H##  ###H\nH##    #H$   H#   $H#    ##H\nH###  ####HH####HH####  ###H\nH  ##H#  ##H#  #H##  #H##  H\nH   #H    #H   $H#    H#   H\nH  ####HH####HH####HH####  H\nH###  ##H#  #H##  #H##  ###H\nH##    #H    H#    H#    ##H\nH###  ####HH####HH####  ###H\nH    $    HH $  HH    $    H\nH##########################H",
+"S          #################\nS          ########@ ------#\nS    $   H#    $   @H # $  #\n#########H@####### @H ######\n    $    H@    $   @H ######\nH#########@ ##X### @H ######\nH    0$   @      $ @H   0   \n#########H@ ##XXX# ########H\n $       H@    $           H\nH#########@ ##X###         H\nH  $      @      $         H\n#########H@ ##XXX#  #####  H\n        $H@      $  #  $#  H\nH#########@ ##X###    H##  H\nH   0       &         H# $ H\n############################",
+"    --$ --------0----- -----\n   H $#$        H- # -H  $$$\n$&H $# #$      H- ### -H  $$\n## $#   #$    H- #   # -H  $\n 0 X  #  #   H- ##   ## -H 0\nH##  ###  @@@-   #$$$#   -#H\nH   #   #   $   HH###      H\nH  - ###   $H  H##H#       H\nH   - #   $H   H$$H -------H\nH    -   $H   H@@@@H       H\n@@@H  ---H    H$  $H ------H\n   H         H######H      H\n###H###H     H$    $H -----H\n       H    H@@@@@@@@H     H\n       H  0 H$   0  $H ----H\n########@@@@@########H     H",
+"  $       $          $    $ \nH###    H###    H##########H\nH $   $ H     $ H $    $   H\nH###H###H   #####@##@####@##\nH   H  0H   --------------- \n####H######H      $   $0   H\n    H      H @####@@@@@@###H\n    H@@@@@ H @      $  $   H\n#   H  $ @ H @   @@@@@@@@@ H\n#$$@@@###@ H @   @  $ $  @ H\n###@@@###@ H @ $ @ H####H@ H\n  $  $     H @@X@@ H    H@ H\n#########  H @     H   0H@ H\n  $ $   @  H @########@@@@ H\n######H @@@@####@   $  $  &H\n####$#H           H#########",
+"                            \n  S                       S \n  H#######################H \n  H H##   $   $ 0 $   ##H H \n  H###H###############H###H \n  H H H ### $   $0##H H H H \n  ##H###H H#######H H###H## \n  H H H H H H###H H H H H H \n  H###H###H H $ H H###H###H \n$ H H H H H0H@@@H0H H H H H$\n####H###H$H@H@@@H@H$H###H###\n##H H H H@H@H@@@H@H@H H H H#\n##H## H@H@H@H@@@H@H@H@H ##H#\n##H H@H@H@H@H@@@H@H@H@H@H H#\n##H@H H H H H  &H H H H H@H#\n############H#$#H###########",
+"###########################S\n#   HHHHHHHHHHHHHHHHHHH   #S\n# & H HHH    H   HH   H 0 #S\n####H HHH HH H HH H HHH####S\n#   H HHH HH H HH H   H   #S\n# 0 H HHH HH H HH H HHH 0 #S\n####H   H    H   HH   H####S\nHHHHHHHHHHHHHHHHHHHHHHHHHHHS\nH $ H $ H $  H  $ H $ H $ HS\nHHHHHHHHHHHHHHHHHHHHHHHHHHHS\nH   H H H HH H HH H   H   HS\nH H H H H  H H  H H HHH H HS\nH  HH H H H  H H  H   H  HHS\nH H H H H HH H HH H HHH H HS\nH H H   H HH H HH H   H H HS\nHHHHHHHHHHHHHHHHHHHHHHHHHHHS",
+"@@@@@@@@@@@@@@@  S @@@@@@@@@\n  0H      H---   S H      $ \n@@@S##@@@@@#X#@@@S H@@@@ H@#\n@--H       H----H  H   #####\n@  H       $ #$#H0 H  $   ##\n$ XH       H    @#H @@####@#\n@#XH-------H-----@H-------H@\n#$ @       H   $H@@@      H#\n@@X#    $$$H    H@----  $ HH\n@          H    H@H $   X#@H\n###X##     H &  H@H        H\n#H---- H@###@##X@@H        H\n#H$   #H        H#H  @#### H\n#H@--###H       H@H  # $ @ H\n#H  ###@#H  0   H H   #@@#@@\n@#####@@@@##############@###",
+" $                   S      \n####H            0   S      \n  $ H          H######H   $ \n########H######H     #######\n        H      H $        $ \n     $  H      H############\n#H######H   $  H            \n H   $  H@@@@@@H      $     \n#H######H      #####H######H\n        H 0    $    H      H\n $      H###H#######@@@@@@@@\n###H#####   H  $      $ 0   \n   H       H########H#######\n   H-------H        H       \n   H         &      H     $ \n#######################S####",
+"@               @@@@@@@@@@@S\n@0        0     @  $ @     S\n@@------#####H &@ H@ @H@###S\n@#####   $  ###@@ H@ @H@###S\n@    ######       H@ @H@   S\n###H      ####H $ H@ @H@ $ S\n# ###@#H      H###@@ @H@###S\n#  $  ##@#H   H    @ @H@###S\n#####    ###@#H    @ @H@   S\n# $ #@H#     ##@##H@ @H@$$ S\n###   H##@@#  $  @H@ @H@###S\n# #@##H    ###@@#@H@ @H@###S\n#   ###@##H  $   @H@ @H@ ##S\n# H##   $###@@#H#@H@ @H@  #S\n# H#           H $H@  H   $S\n#$H#@####@#####@##@@##@#####",
+"            $               \n ------- ####H&             \nH          $ H    $      $  \nH        H@@@@ #######H#####\nH        H $          H     \nH######H ####H        H     \nH      H   $ H0H###########H\nH      H H@@@@ H@@@@@@@@@@@H\nH    $H# H$    H@     $   @H\nH    H#  ####H H@H@@@@@@@H@H\nH  $H#      $H H@H@   $  H@H\nH  H#    H@@@@ H@H@@@@@@@@@H\nH H#     H $   H@H    $    H\nHH#      ####H H@@@@@@@@@@@@\nHH  0        S H    0       \n############################",
+"     -     - -      -  $  $ \n-   - -   - H -    - H######\n - -   - -  H  -  -  H      \n  -     -   H   --   H  0   \n $   $  $   H   -    H@@@@@H\n@@@@@@@X@@@@@@H-     H@ $ @H\n              @      H@H@$@H\n             $@  & $ H@H@$@H\nH##########H#@@H####-H@H@$@H\nH     0    H##HH     H@H@$@H\nH    ##    H##H   $0  @H@$@H\nH ###  ### H##@@#####H@H----\nH ###  ### H##       H      \nH ###$$### H#     --$H #### \nH $ $##$ $ H##  H#  #H##$$##\n############################",
+"H   -                  H----\nH    H                 H @  \nH    H             0   H @$$\nH $  H####  $  $H#####X#H###\nH##  H   #########      HH#X\nH    H                   HHX\nH     H-------------------HH\nH     H                    H\nH     H $       0   $     $H\nH     #####H@@@@@@@@@@##X###\nH---       H          ---   \n   0$      H         H      \n#########H H   $     H-   $ \n        #####H@@@H#### #$###\n$       &    H   H   0 #####\n#############H   H##########",
+"#@#@@#             S@#@@###@\n##@@##             S#@@###@@\n   @#@#  $      $  S#@     @\nH#   @##@###@H##@  S#@ #@H @\nH#@  @#@@###@H ## $S@  #@H @\nH##     @##@@H  #@### $#@H @\nH@##$    #@@#H        ##@H$ \nH#@####   @##H  -------#@@#H\nH @@#@##$  #@H $       #@  H\nH     H##   @@#@@#@    #@  H\n@###@@H@##            $#@  H\n#@#@@@H#@##$   0    $###@  H\n   $  H@@###X@@@@@@X###@@H##\nH#@###@@   0         &   H@#\nH@###@  H##@@#@@##@#@@##@@@#\nH   $   H            0   @#@",
+"         H                  \n         H      $    0      \n----  $  S     @@@@@@@@@@@@H\nH  @@@@@@@                 H\nH         -----  ----- H@@@@\nH---------        H    H    \n    0          $  H#   H    \nH@@@@@@@@@@@@@@@@@@#   @@@@H\nH                         HH\nH      $      $     0  @  H \n@@@@##@@@@H #@@#@@@@@@@@  H \n          H               H \n       $  H      $        H \nH@@@@@@@@@@ @@@@@@@@      H \nH                   ------H \nH          &        0       ",
+"                            \n         0     0        $ $S\n      H##############  H####\n      H ############  H#####\nH######  #$##$##$##  H######\nH#######           0H#######\nH#############X#########    \nH########$ $    $ $##### $$ \nH#########X###X#############\nH       0          $######  \nH  H#####H#####H  -H####  $H\nH  H  H  H  H  H   ###  $H##\nH  H$$H$$H$$H$$H   #  $H####\nH  H#####H#####H    $H######\nH              &   H########\nH###########################",
+"S              #############\nS  $     $     #############\n##############H  $          \n###########################H\n     $ 0   0 $             H\nH###########################\nH        $          $       \n###########################H\n    $        $      $      H\nH###########################\nH   $  0 0  0     $         \n###########################H\n   $      $      $      $  H\nH###########################\nH     $           $  &      \n############################",
+"############S ##############\n#---------# S  #---------#  \n #$  H  $#  S   #$  H  $#   \n  #$ H $#   S    #$ H $#    \n   #$H$#    S     #$H$#     \n    #H#     S@@@@@##H#      \n &  #H#     S@   $ #H#  0   \n###H#H######X#######H######H\n   H H 0            H      H\nH##@#H##############H#@#####\nH---#H#------------#H#      \nH $# H #$        $# H #     \nH$# $H$ #$      $#  H  #    \nH# $#H#$ #$  H###   H   # $ \nH $##H$#HH#@H#@#  0 H  $ ###\n#########H  H $#############",
+"$$$----$$$ $$$-----------$$$\n###    ###H###           ###\n###    ###H###           ###\n###    ###H###    $$$    ###\n###    ###H###    ###    ###\n###    ###H###    ###    ###\n###    ###H###    ###    ###\n###    ###H###    ###    ###\n###    ###H###    ###    ###\n###$--$###H###$--$###$--$###\n####$$####H####$$#####$$####\n##########H#################\n ######## H ####### ####### \n  ######  H  #####   #####  \n   0     &H          0      \n############################",
+"#S##########################\n#S------------------------ #\n#S#@@@#@@@#@@@#@@#@H#@---#H#\n#S#    $    $   $  H   $H#H#\n#S$H@@@@@@@@@@@@@@@@@@@@H@H#\n#S#H#----------------@ $H#H#\n#S$H# @@@@@@@@@@@@@@@@####H#\n#S#H# @ $$$$$$$$$$$$   $#$H#\n#S$H# @###@@@@@@#@@@@@H###H#\n#S#H#     0           H$#$H#\n#S$H#@@@@@@@@@@@##@@@@H# @H#\n#S#H------------------  H#H#\n#S#@@##@@H@@#@#@@H@@@@@@H$H#\n#S 0     H @@    H  0  $H#H#\n#@@@#@###@@@@H@@#@#@@##@@#H#\n &           H            H#",
+"#####################     S#\n# &##--- @@   $           S#\n# #@  $ H@@######HH H#H H S#\n# #     H    @@# HH$H H H S#\n# #H####@##$   # HH H H#H S#\n# #H#      @##   HH H H H S#\n#$ H#   $  #@# H# H H H H S#\n##HH##X#@###@# H#$#S##H#H S#\n##H      0     H#X#S# H H S#\n##H##@#######@HHH #S# H H S#\n##H #@#######@HH  #S# H H0H#\n# H  @  $    @H   #S#HH###H#\n# HH#@#######@H $ #S#H0   H#\n# #H#@#######@H@@@#S####  H#\n# #H#     $  @@#   S   #  H#\n# $H #@@@@@@@@@# 0 S   #####",
+"   -- $         -$    $     \n  H  ##        H ##   ##H   \n  H        $0  H        H  $\n $H--      ## $H  0$    HH##\n##H  H$0     ##H  ##   $ H  \n   $ H##       H      ## H  \n  ## H- --0$---H         H  \n  $    H  ##    $   $-   H$ \n ##    H       ##  ## H$H## \n    - $H  $           H##   \n   H ##H  ##   $      H     \n $ H     $    ## $    H$    \nH##H    ##       ##   H##   \nH                           \nH             &             \n############################",
+"               -----        \n          ----H     0$  $   \n     ----H      0 $ #######H\n ---H         $ #####  $  #H\nH         &$ ####   $0#X#H#H\nH  X#X ## ####  $ #X### #H#H\nH  $ $ $  #  $ ##X#  $  #H#H\nH ## X#X  # ####   $###H#H#H\nH  $ $ $  # #  $ #X#X #H#H#H\nH  ### X# # # ##X#  $ #H#H#H\nH  $ $ $  # # #  $ ##H#H#H#H\nH #X X##  # # # #####H#H#H#H\nH  $ $ $  # # # #   #H#H#H#H\nH  ##X X# # # # # $ #H#H#H#H\nH        0# # # #####H#H#H#H\n###########          H H H H",
+"          S                 \n          S                 \n $ 0 $   @H@   -------- &   \nH@###@@# @H$          ####  \nH@       @H@    $          $\nH@----   @H@  ####---      H\nH@      $@H@  $         $  H\nH  $@###@@H@###      H#### H\nH@#@@    @H@      0$ H#    H\nH@-------$H@   ########    H\nH@    $  @H@   $        $  H\nH@   @###@H@--####--  H##  H\nH@$      @H@        $ H    H\nH@##     @H@      #####    H\nH     0   H                H\n@###@####@@@@###@####@@##@@@",
+"##S####S#####S#####S#####S##\n# S$0  S     S   $ S $   S #\n#H########X####X##########H#\n#H#$       0$        $   #H#\n#H#####X########X#######H#H#\n#H#  $          $      #H#H#\n#H#H####X####X#####X##H#H#H#\n#H#H#                #H#H#H#\n#H#H#H#$     0     $ #H#H#H#\n#H#H#H###X##X###X#####H#H#H#\n#H#H#H   $        $   H#H#H#\n#H#H###X############X###H#H#\n#H#H   $         $      H#H#\n#H###X####X####X######X###H#\n#H   0   $    &     $  0  H#\n############################",
+"                  0         \n###########################S\n$ 0     #       $  # $     S\n###H# #H#H######## #H# ##H##\n###H#H#H#H#  $   # #H# ##H##\n###H#H# #H# #### # #H#   H H\n#$#H#H#H#H#H#& # # #H# ####H\n#  H#H#H#H#H## # # #H# #H  H\n H#H#H#H#H#H  $# # #H# #H###\nH### H#H#H###### # #H# #H  H\nH## #H#H#H $     # #H -####H\nH  -#H#H########## #H# #H  H\nH## #H#H           #H# #H###\n--# #H##############H# #H  H\n     H      0       H# ####H\n###################### 0   H",
+"@S                        S@\n@S  0$$$$$$$$ $$$$$$$$$0  S@\n@@@@@@@@@@@@@S@@@@@@@@@@@@@@\n      $ $    S     $  $     \n    @H@@@@   S   @H@@@@@    \n     H$ $    S    H$  $     \n   @@@@@@H@  S  @@@@@@@H@   \n      $ $H   S     $  $H    \n  @H@@@@@@@@ S @H@@@@@@@@@  \n   H  $ $    S  H  $  $     \n @@@@@@@@@@H@S@@@@@@@@@@@H@ \n      $  $ H S    $   $  H  \n @H@@@@@@@@@@S@@@@@@@@@@@@@ \n  H                         \n  H   $  $      & $   $    0\n############################",
+"                   #######  \n----------$      0S ######  \nH        H#H----   S ######H\nH       HX#XH $H$   S ##  #H\nH-------HX#XH ###H   S #$ #H\nH       HX#XH0###H    S ###H\nH0      HHHHH ###H     S ##H\n#-----  @XHX@ ###H      S #H\n##$  H  @XHX@    H       SSH\n###$ H  @XHX@ H--H---------H\n####$H  @XHX@ H             \n#####H0 @XHX@ H------H##$###\n     H  @XHX@ H     H@######\n     H  @XHX@ H    H@#######\n     H   &H   H    H@#######\n############################",
+"#######HH----------HH#######\n######HH   -    -   HH######\n#####HH     #00#     HH#####\n####HH    - #### -    HH####\n###HH    - ###### -    HH###\n##HH----- ######## -----HH##\n#HH    - ####$$#### -    HH#\nHH      ############      HH\n#HH    - ####$$#### -    HH#\n##HH    - ######## -    HH##\n###HH    - ###### -    HH###\n####HH    - #### -    HH####\n#####HH    -    -    HH#####\n######HH            HH######\n#######HH0   &    0HH#######\n############################",
+"S                           \nS    #   0 #       0   0    \nS------$H#H ##H##SS#SS##H   \nH      #H #H# H# $# $#  H   \nH &     #  # H# H#  #   H   \n#####    ## H#  #  #    H   \n    #   $# H# $#  # --- H   \n   #    # HHH #    #  #####H\n $#   $#  #HH#  ##  X      H\n##    # $# H#  #  #  #     H\n#   $#  # H#  #    #  #$   H\n    # $# H# $#  H#  #$ #   H\n  $#  # H#  #   H #  #  #  H\n  # $# H#  #    H  #$ #  # H\n #  # HH     $  H   #     #H\n      H##################  H",
+"@@@@@@@@@@@@@@@@@@@@@@S    @\n@         0           S    @\n@    H#@##@@#H@       S    @\n@    H      SH@#@##@@#S    @\n@ ##@H     HSH# # 0#-------@\n@$   H   $SHS## # @#      $@\n@    H   HSHS#  #  #      0@\n@H   H   HSHS# $#& #      #@\n@H   H   HS@##  ## #     $#@\n@H@@@@X#@@S@     # #     ##@\n@H --------@-----# #  $   #@\n@H     $  H     ## #    ###@\n@H  H@X@@@H@@@#H#  #   $#  @\n@H  H@   @H@  #H####X#@# $ @\n@H  H@   @H@$ #H        ##@@\n@H $H@ 0 @H@#####@@###@####@",
+"H 0 ##          ------------\nH#####       ##H            \nH#####       ##H #@#@#@#@#@#\nH#####       ##H $ $ $ $ $ $\nH##$##       ##H#X#X#X#X#X#X\nH##### $  0  ##H#X#X#X#X#X#X\nH##############H------------\nH##############H   @ @ @ @ @\nH  & 0         H   #X#X#X###\nH########H########H     X###\nH########H   #####H####HX###\nH########H##$  ###H####HX###\nH########H####$  #H 0  HX###\n         H######  H####HX###\n    $ $  H########H####HX###\n##################H $$ HX###",
+"                           S\n                           S\n                     0-$$$-S\n  $-$-               H$###$H\n$H# # $-            $H#####H\n#H    #           $ #H##$##H\n H      $-        #H-H#####H\n H      #       $ -H  $###$ \n H              #H          \n H        $      H    $$$$  \n H        #   $ -H   $####$ \n H            #H     ####HX \n H         $-  H     ###HX# \n H         # $-H     ##HX## \n H          $# H     #HX### \n H  &       #  H 0   HX#### ",
+"    S                       \n    S              0        \n    S            H#####H    \n $H####H#H0    $ H#   #H    \n#H#####H#####H##H######H###H\n#H    @H $  @H @H  @# #H  $H\n#H ###@H @# @H @H $@# #H ##H\n#H $##@H   $@H @H # # #H ##H\n#H ###@H # #@H @H @@  #H ##H\n#H   $@H @   H$#H ##$ #H0 $H\n#H#####H#####HX#H######H###H\n$H------- $$ H  0 ##     @$H\n@@@H    ##@@@##H@@#$     $@H\n   H###$#@@@@@#H@@@@@@H@@@@H\n&  H#$##$$$$$$ H$     H    H\n@@@@@@####@@@@@@@###########",
+"S                           \nS      ------------------###\nH    $0         H          #\nH##X####        H          #\nH      #        H $0H ## $ #\nH $ H  # $   ---H###H#######\nH###H$ ##### $  H   H       \n    H##########XH   H      $\nH   H##  $ ####XH $#H-----##\nH###H##########XH###H $ H ##\nH     #---------H#$#HX##H ##\nH$0H  #     $   H###H   H ##\n###H  #   $ ##  H###H   H ##\n   H  # $ ##    H###H   H ##\n   H &####    $ H###H  0H ##\n############################",
+"                            \n      SSSSSSS&S       S     \n    0    S    SS     SS0@   \n  $H$    S     SS   SS @@@  \n $HHH$   S      SS SS @@@@@ \n$HHHHH$  S       SSS @@@@@@@\nHHHHHHH--S  $0 $  S----HHH  \n   H    ############    H   \n  $@$   # $      $ #    H   \n $@@@$  # -------- #    H   \n @@@@@  # H      H #    H   \n  @@@   # H      H #    H   \nH#####H #$H   0  H$#    H   \nH     H ############    H   \nH     H  H        H     H   \nH#####HH############HH#####H",
+"     S                      \n     S           @@@@@@@@@@@\n@@@@@S@@@@@H----H          @\n@    S     H &  H   0      @\n#####H######################\n##H  H  H###    ####      ##\n#HH#####H### ## ############\n#H###### H## $# ### ##  ## #\n#H# ### #H## ## ### $### $ #\n#H## $ ##H##    ### ## $## #\n#H#######H#########X########\n#H  # #$ HH              0H#\n#H####### H########H######H#\n#H $###   H      ##H      H#\n#H      0 H   $  ##H   $  H#\n############################",
+"         $   $              \n $   $   ##H##   $   $    $ \n ##H##     H     ##H##   #H#\n   H      H        H      H \n    H      H        H    H  \n   H       0H   $$   H    H \n  H        H    ##  H ---- H\n   H      H        H      H \n    H      H ------ H    H& \n   H ----- 0H        H    ##\n  H   $$   H        H       \n   H  ##  H        H        \n  0 H      H        H 0     \n#####XXXXXXXXXXXXXXX#######H\n                           H\n############################",
+"###############            S\n#             #            S\n# ------------HH#######$   S\n#             H#  $  # #---H\n#$ $0      &  H#     # #0  H\n#H######H@@@@@@#@@   H  ## H\n#H     #H      ###   H     H\n#H$    #H-------   0 #H    H\n#H   ##@H      #######H   H#\n#H  ##$@H    ###     #H#####\n#H  #  @H  $##$# $$  #H## ##\n#H##   @H  ##  #######H# # #\n#H#$   @H ##   #-----#H## ##\n#H     HHH#    #  $  #H#$# #\n#H     H#H           #H## ##\n############################",
+" ----      $$$$$$$     ---- \nH    ##################    H\nH @@@##################@@@ H\nH    ##################    H\nH0@H ################## H@0H\n@@@H #    #    #    ### H@@@\n   H #$$$$#$$$$#$$$$### H   \n   H ################## H   \n   H ################## H   \n   H ################## H   \n   H ###    #    #    # H   \n   H ###$$$$#$$$$#$$$$# H   \n   H ################## H   \n   H ################## H   \n   H ################## H   \n   H                   &H   ",
+"#                         #S\n#      $  0   -----------$#S\n#############HH    0 $  H##S\n####         HH########### S\n#####  $  0  HH        ##  S\n#############HH  $    ###H S\n#######      HH########  H S\n   $  ##  $  HH     ###X#H S\nH############HH $  ##    H S\nH## # ####   HH##### $   H S\nH  H#H# $##  HH  #####X##H S\n@@@H H#H####&HH ## $     H S\n@@@@@H H# ###HH#####X####H S\n@@@@@@@HHH# #HH#         H S\n         H H HH          H S\n############################",
+"                     S      \n    0           @    S   0 $\nH@@@@@ @@@@@@@H@@   #S#H####\nH       ---   H@$##H#S#H####\n##H## ##  H#0 H ###H#S#H##$#\n  H  ##$# H # H##  H#S#H####\nH#   ####XH  #H  H###S#H    \nH    &    H   #  H#  S ####H\nH######## # $#  $H#H#######H\nH########X# #  ####H##     H\nH########X#     $##H  ######\nH##$   ##X#----H# #H------  \nH##   $##X#H   #  #$    # #H\nH########X#H  #######H###$#H\nH   ##$    H ##      H  ###H\nH##########H###########    H",
+"      -----------$          \n@@@@@@   ##     #@@@@@@#H   \n@------  $$     #      #H   \n@H      ###X    # 0   $#H   \n@H$$    $  $    ######X#H   \n@@@@H $ #X##          0HH   \n    H       $   $   0-- H   \n    H     #@@@@@@@@@#-- H   \n    H$0 $ #0     $  #   H   \n    H####H######X####   H   \n     #  #H              H   \n     #  #H              H   \n     #$$#H              H   \n     ##X#H              H   \n         H    0  &      H   \n###@@@@@###@@@@###@@@@###@@@",
+"S                           \nS                           \n@@@@@@@H               H@@@@\n       H   0         0 H    \n       H#######@@@#####H    \n   #   H               H    \n  #  --H               H    \n  # $ $H    $#$     $$$H    \n  # #$#H--  # # $$$ ###H--  \n #  #$#H$ $--$# ### #$#H$ $-\n #  ###H#$# $#$ $$$ ###H#$# \n #    #H$#$ ### ### #$#H$#$ \n#     #H#$#         ###H#$# \n       H-H             H-H  \n       H    &          H    \n###@@@#########@@@@#########",
+"@@@@@@@@@@@@ S @@@@@@@@@@@@@\n@--------H#@-S-@#H---------@\n@      $ H#--S--#H $       @\n@   $  ##H--$S$--H##  $    @\n@  $##X-HH#@#S#@#HH-#X# $  @\n@ $##--H-#X-HSH-X#-H--###$ @\n#$##--H-----HSH-----H---##$@\n#X---H------HSH------H----X#\n#---H0------HSH------0H----#\n#   H######XH&HX######H    #\n# $ H       ###       H  $ #\nH   H    0  #$#  0    H    H\nH---H#X#####H H#####X#H----H\nH $  H      H H      H  $  H\nH    H  $   H H  $   H     H\n#########@#######@######@@@@",
+" ----$                $ $&#S\n     #H              H#####S\n     #H             HX#####S\n     #H            H#X##  #S\n     #H           H##X##$ #S\n $ 0 #H          H#$#X##XX#S\n####  #H        H# H#X##  #S\n$   #$ #H$     H# $H#X##  #S\n###H #  ##H   H####H#X##  #S\n$  #H #$ #H$0H# $ $H#X##  #S\n##H #H #  ##H######H#X##  #S\n$ #H #H #$ #H $ $ -H#X##  #S\n#H #H #H # #H##### H#X##XX#S\n #H #H #H          H#X##   S\n  H  H  H     0    H       S\n############################",
+"                      S     \n                      S     \n0       $#$           S#$   \n#####H########H#H##########H\n$   #H $      H#H    #     H\n###H#####H##########H#H#####\n$  H     H  0       H#H    $\n#H##############H###########\n$H##$  #      $#H    0 #$   \n#########H#########H########\n##H     0H###$ ##  H  ##  $#\n##H####H#########H###H######\n$ H####H# $#####$H###H    ##\n##H####H#########H######H###\n##H   #H     # & H  #   H  $\n############################",
+"              0  $          \n         $  ######H# $      \n     ###X####     H#####X#  \n     #      #     H#     #  \n     # 0$   #     H#     #  \n ######## $ #$  #H#####$$#  \n #      ###X#####H    #X####\n #      #     $ #H 0$    - #\n #      #    H########### H#\n #   $ $#    H#         $ H#\n #  #####    H# $  H#H H####\n ####   # $#H####  H###X#   \n    # $ ####H   # $H#       \n    #####  #H   ###X#       \n            H      &        \n@#@#@#@#@#@#@#@#@#@#@#@#@#@#",
+"S                          S\nS--------------------------S\nHH                        HH\nH  #X##    ###X##  ######  H\nH  #  ##   #    #  #    X  H\nH  #   ##  #       #       H\nH  #    #  #       #       H\nH  #   $#  #    $  #       H\nH  #   ##  #   ##  #    $  H\nH  #$ ##   #   $#  #$  $#  H\nH  ####    ###X##  ##X###  H\nH      &                   H\nH H######  ######  #H####  H\nH H#   $#  ######H #H##$#  H\nH0H#    # 0## $##H  H####  H\n############################",
+" S                          \n  S                         \n H$    $H      $H     $H    \n $H    H$      H$     H$    \n H$    $H      $H     $H    \n $H    H$      H$     H$    \n H$    $H      $H     $H    \n $H    H$      H$     H$    \n H$    $H      $H     $H    \n $H    H$      H$     H$    \n H$    $H      $H     $H    \n $H    H$      H$     H$    \n H$    $H      $H     $H    \n $H    H$      H$     H$    \n&H$    $H     0$H   0 $H  0 \n############################",
+" --------#          0       \nH        #  $    H####H # #H\nH XXXXXX #####H@ H@   H # #H\nH XXXXXX #  $ H@ H@H@ H # #H\nH XXXXXX #H####@ H@H@ H # #H\nH XX$$XX #H $  @ H@H@ H # #H\nH XXXXXX #####H@ H@H@ H # #H\nH XXXXXX #  $ H@ H@H@ H #$#H\nH       0#H####@ H@H@ H ##XH\nH#########H $  @ H@H@ H    H\nH#############H@##@H@######H\nH#########  $ H@@@@H@@@@###H\nH##$$#####H####@ $ S $ @$##H\nH########$H@#@@@@@@@@@@@###H\nH@@@@@@@@@@       $  0$    H\nH &        H################",
+"@S#@@@#@@##@##@@#@ @@#@@##@#\n@HSSSSS@S@#@@#S@SSSSSS@@####\n@H & $S@S $$$ S S  0 S $  S#\n@H@#@#S@S#@##@H#H@###H####S#\n@H $  S@S $$$ H H $##H###@S#\n@H@#@SS@S ### H H @@$H$##$S#\n@HSSS $@S     H$H  #@H@#@@S#\n@H  S##@S  $  H@H  $ H----S#\n@H$ 0S @S ### H@H  #@H  $@##\n@H####H@S  #  H$H  # H ##$S#\n@H  @ H@SSSSSSH@H  # H   @H@\n@H  @ H---------H$0# H@$$$H#\n@H  @$H@####H $@H###########\n@H  @#H@   #####@#@-------H#\n@H $  H  $   $       0 $$$H#\n@######@#@@@@@@@@@@@@#@@@@H#",
+"                  H   S     \n        --        H   S     \n$   $  -- H     --H  $S0    \n####H--   H 0  ---#X##H#H   \n    H  @#X#H  ---$#$  S#H   \nXX###H  $  H-H@@ @######H   \nX$   H  @    H   @@@@ --H   \n X$  H      $H $     H@     \n  #$ H#X##H@@@@@@H#X@H@     \n  H#$H    H  $   H   H@     \n  H XH@   H#X####H##@H@     \n  H -H  $ H  $   H  @H@     \n  H@ $  @ H####X#H @$H$@    \n  H  @    H  $   H @@H@@    \n  H       H##X###H  0H      \n##########H  0  &H##########",
+"              S             \n              S             \n              S             \n ------   0  H#H  0   ------\n      H---H#$H#H$#H---H     \n H#$ #H   H#######H   H# $#H\n H####    H-H# #H-H    ####H\n HH##       H###H       ##HH\n  H##       H# #H       ##H \n  H##       H###H       ##H \n  H##       H# #H       ##H \n  H##       H###H       ##H \n  H##       H# #H &   0 ##H \n  H#########H###H#########H \n$ H##   $  #H $ H#  $   ##H$\n@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+"                        S   \n               $     #0#S#  \n      H---H########### #S#  \n$ ----H    #      $  # #S#  \n#H         #    ###### #S#  \n##H      0 #    $      #S#  \n###H     $ #     ----- #S#  \n####H -----#$  $#    H  S   \n@@@@@@H    ######    H--S   \n      H    ######    H #####\n      H    ######    H #$ 0 \n      H    ######    H ####H\n      H              H     H\n    --H              H     H\n0 $#  H       &      H     H\n####  H##$###########H  ###H",
+"             SS             \n  0 HHHHH  $$SS$$  HHHHH 0  \n    HHHHH H######H HHH H    \n  H#H H H H  $   H H H H#H  \n  H#H H H H######H H H H#H  \n   #H H H-H  & $ H-H H H#   \n   $@ H @-########-@ H @$   \n   XH H H-H######H-H H HX   \n  HXH H H-H######H-H H HXH  \n  HHH H H  H#XX#H  H H HHH  \n  HHH H H  H#XX#H  H H HHH  \n   HH H H   #$$#   H H HH   \n    HHH H          H HHH    \n     HHHH          HHHH     \n      HHH          HHH      \n       0H##########H0       ",
+"$  ############S############\nH#---    -   $#S#          #\nH#$# #### #####S#H###H####H#\nH#$# #  #   $ #S#H###H####H#\nH#$# #$$#######S#H  #H 0$#H#\nH#$# ##########S###H#H####H#\nH#$#  $    0   S  #H#H####H#\nH#$#####H####$ S $#H#H    H#\nH#$#    H   #######H######H#\nH#$#H###$##H  $   #H   $ #H#\nH#$#H# $  #######H########H#\nH#$#H H##H0$    #H    $  #H#\nH#$############H########H#H#\nH#$#$  # $ # $ H$ #   $ H#H#\nH#X#H#H#H#H#H######H######H#\nH $ H#H$H#H$H#&  $ H  $   H#",
+"  S                         \n  S                         \n  S      -----        -----H\n 0H    -      H  -- 0H     H\nX#H---H #X##  H##  ##H ##X##\nX#    H##X### H##  ##H ##X# \nX#    H##0-   H##  ##H ##   \nX#    H##H ## H##  ##H- #   \nX# $  H##H$## H##$ ##$HXX$& \nX --H-H##H ## H##  ## H#### \n## HH  ##H  # H##  ## H#### \n##HH   ##H X -H##  ## H##   \n##H    ##H ##  ##  ## H##   \n##H $--##H  $   # $#  H   $ \n#####H ######H  ##X#  H####H\n#####H $#### H  $#X$  H#####",
+" -  0   #### 0  $   ####    \nH H####H####H###### #######H\nH H####H  $ H###$## ####$##H\nH H#$$#H###########    ####H\nH #####H     --------------H\nH     #H0        $  $       \nH#X#H #H#####X#######H $ $  \nH$ #H #H----- -----H@@@@@@@@\n## #H #H    $ $    H  &$  $ \n   $H #H#####X#####H#######H\n##H@@ #H-----------H       H\n##H   $H    $     @######H H\n##H##############S@    $ H H\n$#H#             S@#####X# H\n##H#     $    $  S@    0   H\n############################",
+"             HH----HHHHH####\n            H##H---H$$ H####\n           H####H   HH$H H H\n          H######H    HH$H$H\n          H######H     HHHHH\n          H#@#@X@H     H H H\n          H$@#@X$H     H H H\n          H#@#@X@H     H$H$H\n$---------H#@#@X@H     HHHHH\nH$        H$@#@X$H     H H H\n#H$       H#@#@X@H     H H H\n##H$      H#@#@X@H     H$H$H\n###H$     H$###X$H     HHHHH\n####H$    H######H     H H H\n#####H$  H@# #@ #@H   &H$H$H\n######H 0H@# #@ #@H0 H######",
+"@S                         @\n@S@@@@ @@@@@@@@@#@@@@@@@@@$@\n@S    $   $----   --------H@\n@S       H##  #####     ##H@\n@S     $ H       $#  # $#$H@\n@S    ###H  $ &  ##  #X##@H@\n@S $     H#####H  # 0     H@\n@S ###   H#   #H  #---H####@\n@S     0 H#$  #H  #   H--- @\n@S   H#########H###   H  $ @\n@### H#$ # $  #   #   H ###@\n@$ ##H#########   #   H #  @\n@####H---$$@$$#$  ##@@@H@##@\n@   #H  ###@#####H#    H  $@\n@ $ #H    $      HH  0 H#H @\n#####H############H#########",
+"  ---      $  $    ---  @ #H\n##  #H    H####H  H0  ##@  H\n ## #H   H##########H ##@ #H\n##  #H#####$##$#####H #$@##H\n$##$#H     0        H     #H\n#################X#########H\n   $ 0   $          &   0  H\n@@@@@@@@@@@@@@@@H###########\n ------------- @H           \nH      -      H@H---------- \nH     - -     H@## ## ## ##H\nH    - # -    H@@@@@@@@@@@@H\nH   - ### -   H------------H\nH  - ##### -  HX#X#X#X#X#X#X\nH - ##$$$## - H@            \nH- ######### -H@        0   ",
+"                 0 0 0-     \n               H###### H###H\n               H#    # H###H\n           H######   # H###H\n           H#    #   # H###H\n       H######   #$$$# H###H\n       H#    #   ##### H###H\n   H######   #$$$#     H###H\n  0H#    #   ##### H#######H\n######   #$$$#    0H#    ##H\n#    #   ##### H######   ##H\n#    #$$$#     H#    #   ##H\n#    ##### H##### $$$#$$$##H\n#$$$$#     H#@@@@@@#@@@#@@@H\n###### H#####        &     H\n       H####################",
+"H                          H\nH     H#$##H     H##$#H    H\nH0$   H####H     H####H   $H\n####H H####H-----H####H H###\n    H H##$#H     H#$##H H   \n  $0H H####H     H####H H$  \nH#### H####H     H####H ###H\nH     H#$##H-----H$###H    H\nH $   H####H     H#$##H  $ H\n####H H##$#H     H####H H###\n    H H$###H     H##$#H H   \n  $ H H####H-----H####H H $ \nH#### H#$##H     H###$H ###H\nH     H####H     H#$##H    H\nH  &  H##$$H  0  H####H  0 H\n############################",
+"---------    H      -----   \n         H    H    H        \n   ------H $   H   H        \n  H $ 0  ###   H    H       \n  H ####      H ---  H $$-- \n  H          H   $   H @@   \n  H----   $ H    @  H      $\n       H ## H      H       #\n       H     H     @@@###@##\n       H      H --          \n   $0$ H       H         @ @\n  #### H----   H   @@@@@@@ @\n$        $$   H $      $ $0@\n@        @@  H  #  #########\n           & H              \n#####@@@#########@@@########",
+"-----------------------H    \n  $    $     $     $   H    \n####  ####  ###X  ##X# H    \n     $    $      $     H    \n#  #X##  ##X#  X###  # H    \n $      $   $      $   H    \n####  ####  ###X  ##X# H    \n    $     $     $      H    \n#  ##X#  #X##  X###  # H    \n  $     $     $    $   H    \n####  ####  ###X  ##X# H    \n0    &           0     H   0\n########################S###\n########################S###\n######################  S  #\n###################### 0S0 #",
+"            0              S\n    $                 $    S\n  H###H    ##H##    H###H  S\n H# $ #HH##HHHHH##HH# $ #H S\n#H#####H##HHHHHHH#H######H#S\n     0   HHHH$HHHH         S\n#########HHHHHHHHH#########S\n ##$##   #HHHHHHH#  ##$##  S\n  ###     #HHHHH#    ###   S\n   #       #HHH#      #    S\n            #H#            S\n            #H#            S\n            #H#            S\n            #H#            S\n    0        H     &       S\n###########################S",
+"####@@#####################S\n# $  @     $  0    &      #S\n#H#H @#X#H######X######## #S\n#H##H #X#HH##$--------$   #S\n#H ##H X##HH##$   $  $##H #S\n#H  ##H ###HH##$    $## H#HS\n#HH  ##H ##HHH##$  $##  HHHS\n#HHH$ #HH #H#HH##  ##  #HH#S\n#HHHH  H#H H##HH#X##  #HHH#S\n#$HHHH0H##HH###HHX#  HHH$H#S\n#HH$  HH ##H ###HX $#HHHH##S\n###H####$ ##H ##H  #HHH0HH#S\n#HHHHHHHH  #HH HH0HHH$  HH#S\n#H HH $  H  H#HHH#HH#####H#S\n#$ H#H####H     HHH$     H S\n#####HHHH$H#####HH##########",
+"@@@@@@@@@@@@S  @@@       @#@\n#######@##@@S  ##@       #@#\n   $  #@#@#@S  @#@       #  \nH@###X#    @S 0 #@      $# $\nH####   ----H##@#@X#####H@ H\nH# $# ---@#@H#    X@####H# H\nH###---  @#@H#----X@####H@#H\nH##---      H@     $ ##@H##H\nH#--$   ##@#H#    X##@@#H##H\nH-- @-------H   ----- ##H #H\n   @#0  $  @HX##@ & $   H##H\n##X#@## @##@HX##@@#@@#@    H\n##X#@      @HX    0 $ @#####\n##X#@-------HX##  ####@  $ #\n##     $   @H          #####\n#@####@##H  H  H###@########",
+" ----------  &   ---------- \nH    ----  ######  ----    H\nH    --- ########## ---    H\nH    -- ############ --    H\nH    - #####$$$$##### -    H\nH    - ############## -    H\nH     ################     H\nH     ##$$$$####$$$$##     H\nH     ################     H\nH     ######$$$$######     H\nH      ##############      H\nH    - ############## -    H\nH    -  #$$$$##$$$$#  -    H\nH    --  ##########  --    H\nH0$$$---$  ######  $---$$$0H\n#########H$$$$$$$$H#########",
+"############    ######@@###S\n#--------------------- ## #S\n# H#########H  S#-----H----S\n& H$@$$$$   H  S#$  $$H   $S\n##H#####@###H  S###H###X#H#S\n# HHHHH @  $H  S#$ H-----H S\n#$  @$H  $$#H  S#@ H @@@ H$S\n#######X####H  S#$ H0  $$H@H\n#  $@$$ @  #H  S######H####H\n#  @@@@ @  #H--H#$    H  $$S\n# $$$ $$@$ #H$0H#@$   H ###H\n#H###X####H#########H######H\n#H--------H### -----H-@ ---H\n#H $  $$$ H  $H $ $ H @H$ $#\n##H##H@#H###X#H##@#X#####H##\n $H$$H0 H     H        $$H$$",
+"HH #####0H@@@ @@@H0##### HH@\nH@HH $ HH@HHHHHHH@HH $ HH@HH\n$H@H#H#H@H$##H##$H@H#H#H@H$#\n# H@HHH@H # HHH # H@HHH@H #H\n #HH@H@HH# H   H #HH@H@HH#  \nH# HHHHH #H ### H# HHHHH #H#\nH#H     H#H# $ #H#H     H#H&\nH# HHHHH #H ### H# HHHHH #H#\n #HH@H@HH# H   H #HH@H@HH#  \nX H@HHH@H # HHH # H@HHH@H #H\n$H@H#H#H@H$##H##$H@H#H#H@H$#\nH@HH $ HH@HHHHHHH@HH $ HH@HH\n@H ##### H@@@H@@@H ##### H@@\n@H H $ H H@@HHH@@H H $ H H@@\n@H H#H#H0HH@HHH@HH0H#H#H H@@\nH@H@HHH@H@HHHHHHH@H@HHH@H@HH",
+"      @-------  --- HH##H  S\n$   0$@------$##   HH##HH  S\n###H##@     $##   HH##HH$  S\n   H  @    $##   HH##HH$ @@S\n$  H $@   $##   HH##HH$ @@ S\n###H##@  $##   HH##HH$ @@  S\n  &H  @ $##   HH##HH$ @@ $$S\n###H $@$##   HH##HH$ @@ H## \n###H##@##   HH##HH$ @@  H$$ \n#$#H  @ $  HH0 HH$ @@ H#### \n###H $@###########H@  H$ 0$ \n$##H##@-----------H@ H##### \n###H $@$ $  H      @ H$   $ \n#@@@@@@###  H #### @ H##### \n           0H##$$##@ H$   $ \n############@######@ #######",
+"            HHH             \n           HHHH             \n             HH             \n  0         HHHH         0  \n-----------HHHHHH-----------\n-----------HHHHHH-----------\n ----------HHHHHH---------- \n   --------HHHHHH--------   \n     ------HHHHHH------     \n        ---HHHHHH---        \n$ $ $ $ $  HHHHHH  $ $ $ $ $\n           HH0&HH           \n###########HH##HH###########\n###########HH##HH###########\n $ $ $ $    H  H    $ $ $ $ \n############################",
+"                     @@@@@@H\n--------------  0          H\nH            H@@@@@@@ H# HS#\nH 0H@H       H-----H #H #H  \n@@@@@H@H@ &        H  ## S#X\nH----H H#X###@@@ ##H ##HSS#X\nH    H H# $#   $   H # H#--X\nH      H#  $#### @@H $H#$ $$\nH      H# 0#####   H #H#   #\nHX$     # #####$ @@HSSH#H###\nH #     # $##### $ H  # H## \nH  #    # ###### H@H ###H ##\nH   #   #H $#$ # H H  # H# $\nH    #   H###### H@H # ## ##\nH       #          H        \n##@@@#########@@@@#@#@@@#@@@",
+"S                           \nS                           \n###############H## $      & \n    0     0    H##X#@@@@@@@H\n$  HHHHHHHHHHH H           H\n#$ H  HHHHHHHH H $ $ H#####H\n #$H  H        H #S# ######H\n  #H  H$ $ $ $  H #        H\n   #$ H#X#X#X# H     0$ $ $H\n    # H         H    #H####H\n      H H H H  H      H     \n      H         H     H 0   \n       H H H   H      #####H\n        H H H   H          H\n    0    $S#   H   0       H\n############################",
+"       --          --    -- \n ######$-H########H-$####$- \n #######$H########H$######$ \n ########H########H######## \n ### ####H###     H###   ## \n ###  ###H###$$$  H###$$$-- \n ###  ###H######  H######$- \n ###  ###H######  H ######$ \n ###  ###H######  H  ###### \n ### $###H###     H     ### \n ###$####H###$$$$$H##$$$### \n ########H########H##X##### \n ####### H########H #X####  \n ######  H########H  X###   \n  0  0   H   &    H   0  0  \n#########S###HH###S#########",
+"                           S\n-------- #H            $  $S\n   $#$  H#H#@#@#@#@#@X@#@#@#\n  $# #$ H#H    $   $  ------\n $#   #$H##@#@#@#@#@#H     H\n #     XH#@@@@@@@@@@@H  $  H\n        H----------H###X###H\n                   H#      H\n  $ &$             H#      H\nH#######H 0 $  $   H# $  $0H\nH 0$  $ H#@#@#@#@#@#@@#@X@#H\nH#######H######$ ###       H\nH  $ $  H######## ##       H\nH#######H######### #       H\nH   $ $ H##########  $  $  H\n############################",
+"##S#@#@#@#@#@@# #S#@ ##S####\n##S######@#@@H@ @S@# # S  H#\n#@S      #@  H   S $  0S  H#\n###X##H------H##X#########H#\n & $  H$H#@$ H @  @#@  #  H#\n#####H##H@#@  $ @    @ ---H#\n  @# H@ H@@@#@@# @  -----#H#\n$ 0  H  H  #---------@ $##H#\n#X@##H  H$@@#$ #@$  @  ## H#\n@X @ H  $@#@@#$ @#---H#   H#\n  #  H $@ $$$ @$  @  H    H \nH----H$@ H#@#  @$   #H######\nH H  @@--H      @  $ H @@@@@\nH H#@#$$ H--H  H ####H  @  #\nH H$ $##$0$$H--H  ##@H   0$#\n############H $H$###########",
+"            ###            S\n    $  0 $  @@@     $0  $  S\nH##############H############\nH---------- @@@H            \n           H###H  --------- \n ----------H@@@H$          H\nH $  ----&  ######       $H#\n#####    #H @@@@@@    0$H###\n  - #    #H ######   $H#####\n##$H#    #H @@@@@@ $H#######\n$##H#    #H----- $H#########\n##$H#    #H @@@ H@@@@@@@@@@@\n$##H# $$ #H ### H           \n##$H####X#H @@@ H##########H\n$##H  0   H$###$H#$        H\n############@@@###@@@@@@@@@@",
+"----------------            \n     $          H0          \n    $$$        HHH          \n    $$$        HHH          \n   $$         HH            \n $$ $$$     HH HHH  --------\n$$ $$  $$  HH HH  HH   0    \n   HH         HH      HHHHH \n 0 HHH        HHH     $$$$$ \nHHHH HH    HHHH HH    HHHHH \n     HH         HH    $$$$$ \n     HH       & HH    HHHHH \n############H###############\n            H               \n            H               \n############################",
+"                        S   \n   $                    S   \nH@##                    S@@H\nH@$## $                $S@@H\nH  #$###          0 #######H\nH  # #  ###$     ### $     H\nH--  #$ #  #  $ ##$ @@@@   H\nH  ######   ###X#      ###@H\nH$ &             #@@@H# $  H\nH@@@@--------        H###$ H\nH   @    0$$$$       H  ####\nH $ @$  @@@@@@@@@@   H $@  $\nH#####               H##@@##\nH----H------         H      \n     H               H0     \n   $ H   ###################",
+"             S              \n             S              \n         H   S            H \n   ######H   H------------H \n   #  $ #H   H          0 H \n   #    #H   H@@@@@@##@@##@@\n@#@@#@@#@@#@@H#-----#X###  #\n $0 $     $  H# H   #-- #  #\n#######X#####H# H#$$#$#H#$ #\n ------------H# H####X#H#  #\nH0           H# H$   --HHH##\nH############H######H $  H  \nH           &H      H##  HHH\nH$##### $ ###H## $ #H#$--  H\nH## $ #####$ H$#####H##$ ##H\n####################H  #####",
+"                            \n######HS            SH######\n###HHH$S            S$HHH###\nHH###HHH$          $HHH#X#HH\n$HHH#X#HHH$0    0$HHH###HHH$\n  $HHH###HHH$  $HHH#X#HHH$  \n    $HHH#X#HHHHHH###HHH$    \n      $HHH###HH###HHH$      \n        $HHH#HH#HHH$        \n      $HHH###HH###HHH$      \n    $HHH###HHHHHH#X#HHH$    \n  $HHH#X#HHH$  $HHH###HHH$  \n$HHH###HHH$      $HHH#X#HHH$\nHH#X#HHH$          $HHH###HH\n###HHH$S            S$HHH###\n######HS       &    SH######",
+"S                           \nS      0          $         \nS @@H@@@@         @@@@H@@@@@\nS   H    #$      #    H# ---\nS---H-----#     #-----H@H  $\n#$  H  $   #   #      H#H-- \n #0 H--- #H # #   $   H@   H\n  #     # H  X        H#$  H\n&  #   #  H         $ H@ --H\n@@# # #   H# ------ # H#H   \n    #X    H # $    #  H@H 0 \n$H###     H  #    # $ H####H\n#H@-------H   #  #  ##H####H\n H             XX     H    H\n H                    H    H\n@@@@@@#######@@@@####@@@@@@@",
+"              S             \n   --------  -S---          \n  H        H-     H H####H  \n  H-------0H------ H# H- #H \n  H       H#  --- H#  H $ XH\n  H      HX #H   H#   H   $#\n  H  -- H#   #H - &---H----#\nH #HHS H#$H## #H  #        #\nH# #HS H#######H  #### #####\n##X##S H#  #$ #H-H    -   0H\n##X##S H#######  H#### ####H\n# $ #S H# $#  #H H#$## ####H\n#####S H#######H H#### ##$#H\n#####S H#  #$  H H#    #   H\n#   #S H#######H H##X###X##H\n# $  S#H      #H#H   #  $  H",
+"S                          S\nS                          S\nS-----H     H------H#     #H\n      H-----H      H# $   #H\n $    H     H 0 $  H#####X#H\n### $ #HH   #############X#H\n####### H $          $     H\n#####$  H##   $#$   ##     H\n######$ H##  $###$  ##     H\n#######$H## $#####$ ## 0 $ H\n########H##X###########H@@#H\n#      0H              H ##H\n#  $  ##H       &      H ##H\n########H----H####H$---H ##H\n#  $    H  $ H##$#H#  #H$##H\n##################H####H###H",
+"    ------              -   \n ###      H--   0  H####    \n #$      H-- ######H####    \n ###     --  X####XH#$$#    \n     ###X    X####XH####    \n     ###X ##-X#$$#XH    X###\n     #$$X ## X####XH    X###\n     ###X          H    X$$#\n                   H    X###\n         X##X      H        \nX###X    X$$X      HX###    \nX###X    X##X      HX### ## \nX $ X              HX$$# ## \nX###X              HX###    \n              0    H &      \n############################",
+"   $      - -  0   -      -0\nH### H####$#$#####H -    - H\nH  $ H############H -$ - $ H\nH### H##$#####$###H-  - - -H\nH  $ H############H $   $  H\nH### H#$#######$##H --  -  H\nH  $ H############H - $ -$-H\nH### H##$#####$###H   -  - H\nH  $ H############H  - -   H\nH### H###$###$####H-  - - -H\nH  $ H############H  $   - H\nH### H####$#$#####H   -- $ H\nH  $ H############H -  - - H\nH### H###$###$####H $ - - -H\nH 0  H############H     &   \nH####H##$#####$###H#########",
+"      S                    S\n      S      0             S\n--- 0 S------#####H    0   S\nH##@### #######H$##########H\nH##$### @$   H#H##   $   $ H\nH###### @@@@@H@H   ------- H\nH        ----H H   H       H\n##X###H        H   H  #    H\n---   H###### #######H######\n$   H##     ----# HHHHHHHH--\n    H#  @@@H    #$HHHHHHHH $\nH####  #   @@@H #-HHHHHHHH -\nH     #  H####H #$HHHHHHHH  \nH   H#   H####H #-HHHHHHHH  \nH&  H#H  H# $#H ###########H\n###############            H",
+" -                        - \nH ######################## H\nH #    #  $  $#       #  # H\nH # $  ####X###       #  # H\nH #X####     # $0 $   # $# H\nH #   #      ############# H\nH # $ #      #      #    # H\nH #####  $ 0 #      #    # H\nH #   #########     #  $ # H\nH #      #    #$  0 ##X### H\nH # $  $ #    #######    # H\nH ###X####    #   #      # H\nH # $ #$   0$ #$  # $    # H\nH ###X##########X######X## H\nH           &      0       H\n############################",
+"             HH             \n  0H         HH         H 0 \n ##H##     ##HH##     ##H## \n##$H$##   ###HH###   ##$H$##\n#  H     ##$ HH $##  #  H   \n##$H$ ---##  HH      ##$H$  \n ##H##   ##$ HH0$     ##H## \n  $H$##   ###HH##      $H$##\n   H  #    ##HH### --   H  #\n##$H$##    $ HH $##  ##$H$##\n #XHX#       HH  ##   ##HX# \n   H     ##$ HH0$##     H   \n          ###HH###          \n           ##HH##           \n        &    HH             \n#############HH#############",
+"H                           \nH  --      -----------------\nH   S     $H    $    H   0 H\n### #######H-------H H H@@@@\n $         H $     H H H    \n@@@H### 0  H-------H H @@@@H\n   H $ #####    $  H H     H\n & H #####$#-------H H H@@@@\nH# H---------------H H H $  \nH#######X#####   0   H @@@@H\nH$  ####     #$  ####H     H\nH#############@@ ######H####\nH@############   ######H###$\nH@############H@ ##$###H####\nH@ $##########H@       H    \nH #######$    H@############",
+"            S               \n#         #$S$#         #   \n #---H-----#H#-----H---#    \n  #$ H 0   $H$   0 H $#     \n   #-H-H---#H#---H-H-#      \n    #  H  X H X  H  #       \n H---# H #--H--# H #------H \n H-H  #H#       #H#     H-H \n   H  #H#       #H#     H   \n H-H  #H# & $   #H####  H-H \n H    #H#########H####    H \n H-H  #H# ##### #H##$#  H-H \n  $H  #H# ##$## #H####  H$  \n H-H0 #H# ##### #H#    0H-H \n H---- H -     - H -------H \n H    #H# ##### #H#       H ",
+"#S                         #\n#S-------------------------#\n#S       X###H###X         #\n#S    $X#X   H   X## $     #\n#S  $X#X$$$$$H$$0$$#X# $   #\n#S ##X#X#####H######X#X# $ #\n####         H         #X#X#\n##     $$$$  H0 $$$$     #X#\n#    H######XH#######H     #\n#    H       H       H     #\n#   $H  $$$$$H $ $$$$H 0   #\n# HX#########HX#########H  #\n# H          H          H  #\n# H          H          H  #\n# H          H  &       H  #\n############################",
+"-------------H--------------\n $      $    H   $   $ 0$  $\n0$  $    0 $ H $   $ $      \n #X##X#H H#X####H H#X#      \n #X##X##HH#X####XHH#X#      \n #X##X##XH#X####X#H#X#      \n #X#  ##XH#X#  #X#H#X#      \n #X#  ##XH#X#  #X#H#X#      \n #X#  ##XH#X#  #X#H#X#      \n #X#  ##XH#X#  #X#H#X#      \n #X# $##XH#X# $#X#H#X#      \n #X#X###XH#X#X##X#H#X###X## \n #X#X### H#X#X##X H#X###X## \n #X#X##  H#X#X##  H#X###X## \n         H   &    H         \n############################",
+"$0     #####################\n##H    #####################\nH####H    ##################\nH#######H 0  ###############\nH##### ####H    ############\nH##### #######H    #########\nH##### ##########H 0  ######\nH#### $ ############H    ###\nH####### $ ############H    \nH##### #### $ #############H\nH##### ####### $ ##########H\nH##### #########H $ #######H\nH##### #########H### ######H\nH$   $   $   $ #H### ######H\n##############  H###      &H\n############################",
+"       S                    \n       S                    \n       S   H@@@@@@@@@@@@@@@@\n##HH###H###H     0   -------\n#$#H# #H# #H############  $ \n# #H#$#H#$#HHHH$HHHH$HHH###H\n#XHH###H# #HH@@@@HH@@@HH   H\nHHHHHHHHHHHHH@  $HH@  HH##H$\nHH    H ## HH@ -@HH@ $HH# H#\nHH ###H #$#HH@@@@HH@@@HH#H #\nHH #$ H  ##HH---- HHHHHH#H  \nHH ## H # #H  $   HHHHH####H\nHH    H&## H#######  $H###$H\nHHHHHHH@@@@H#HHHHH@ ##H### H\nH     $  @@H#H H H@ ##H ##H#\n#####H   0  #H H$H@  $H# 0H#",
+"                     000    \n                  $$$$$$S   \n           $$$$$$S#######   \n    $$$$$$S@@@@@@@          \n   S#######                 \n   SS                       \n    S                       \n$$$$S                       \n####H                       \n##########H                 \n###############H            \n###################H        \n######################H     \n########################H   \n#########################H  \n#########################H& ",
+"S                           \nS   $   $   $0 0$   $   $   \n##############S#############\n              H             \n             #H#            \n             $H$            \n   0        ##H##       0   \n   H        $ H $       H   \n  #H#      ###H###     #H#  \n  $H$      $  H  $     $H$  \n ##H##    ####H####   ##H## \n $ H $    $   H   $   $ H $ \n###H###  #####H##### ###H###\n$  H  $  $    H    $ $  H  $\n   H          H &       H   \n############################",
+"             S              \n             S              \n          0  S  $---        \n --------H@@@@#X##  H       \nH        H       $  H       \nH      ######@@@#######     \nH      #$ #   #   #   #     \nH 0 $$ #  #  $# $$# $$# $   \nH#######  ################# \nH#  # #####     #           \nH# $# $  #   H$ # &      $  \nH###########@H@#######X#####\nH            H          --- \nH            H         H  $ \nH        $   H         H ###\n#############H    $ 0  H  $ ",
+"S               S  @####    \nS###############S  @ $H# $  \nS-----------H  #H--@##H# @@@\n$H#@#     $ H--#H   $ H#   H\n@H   ##     H  #H  @##H#  $H\n@H##  $#   &H  #H $@0 H#H--H\nHH $########H  #H  @#H##H  H\nH  ###     @H  #H    H  H $ \nH   ##    $@H  ##H   H  H###\nHH   ######@H0  ###H H  H   \n@H###------@##H   ###HH H##H\n#H    0       #@H   ##H#   H\n#H#######H      #@H   H#   H\n#H##$####H#####H###@@HH### H\n#H#####$#H#####H$  $ HH#$  H\n#H###################H#####H",
+"                            \n          SSSSSSSS          \n          H######H          \n        0 H# 0  #H 0        \n          H#  $ #H          \n     H################H     \n     H#    #    #    #H     \n     H#    #    #    #H     \n     H#    #    #    #H     \n     H#  $ #0 $ #  $ #H     \nH#############X############H\nH#    #    #    #    #    #H\nH#    #    #    #    #    #H\nH#  $ #  $ #  $ #  $ #  $ #H\nH#H##H#H##H#H##H#H##H#H##H#H\nH H##H H##H&H##H0H##H H##H H",
+"----------        ----------\nH         ########         H\nH       ############       H\nH   0  ##############  0   H\nH @@@@################@@@@ H\nH        ##########        H\nH @H        ####        H@ H\n@@@H                    H@@@\n   H  $  $  $  $  $  $  H   \n   H                    H   \n   H        ####        H   \n   H     ###XXXX###  &  H   \n   H  ###XXXXXXXXXX###  H   \n   H   XXXXXXXXXXXXXX   H   \n   H    XXXXXXXXXXXX    H   \n   H      XXXXXXXX      H   ",
+"-----------                 \n           H     #   - -    \n  $  $  $ 0H---- #### H ####\n###########     H#### H X###\n$$       $$ ----H#### H X###\n##$     $##H     # ## H X$$#\n###$   $###H---- # ## H X###\n####$ $####     H# ## H X$$#\n#####$#####  0  H# ## H X###\n###########H######$$# H X$$#\n           H     #### H X###\n#S#    &   H         0H X$$#\n#S###########H##########X###\n#S    ###$###H#####$        \n#S    ####$##H##$ $##H     $\n#S$  $#####  H  ############",
+"########S###################\n& @  @@@S   @H #   H------- \n#H   H @H@@ @H$#H@@H        \n$H@@#H @H@@  H  H         $ \n##H  H @H  ###H@H-----      \n$@H##@$@H##---H@H       ####\n  H    @H@ $@ H@##   $      \n 0H  $ @H@####H@ H       0  \n@@##H# @H@    H--H@@@@@@@@@@\nH  @H#  H@###### H   @-----@\nH#  H###H@ $#$  ###H @ H   @\nH@ H@@ @H@  #      H   H   @\nH@ H@ $@H   ###########H@  @\nH ### @@H@###          H   @\nH    0  H@$ @H $    $  H   @\n#########@##$H@@####@@@H  $@",
+"                            \n     ---S      ---    -   --\nH   H  -#@@@@@@   #### @@H  \nH$  H$  #   @$           H $\n##H-@@H @H  @@#@ XXXX## H#X#\n $H 0$H @H  @$          H   \nH##-H@@ @HH @@#H X    X H   \nH$  H$  @ HH  @H  #$$#  H   \n##H-@@H @  HH @H   ##H--H $ \n0$H  $H @   HH@H     H  ##X#\nH##-H@@ @    H@H  0  H      \nH$  H$0 @     @H@@@@@@@@H $ \n##H-@@H @     @H#  $ $ #H#X#\n $H  $H @     @H#H#@#@##H   \nH##-@@@ @0$$H# H#H $ $  H   \nH &     ######@@##@#@#@#@#@#",
+"      0   S       S   0     \n           S     S          \n            S   S           \n          $###H###$         \n          #$#$H$#$#         \n  $      #$H H#H H$#    $ $ \n  ##H#H######H H######H#H## \n $# H#H      HHH      H#H$# \n # HH#HHHHHHHHHHHHHHHHH#HH #\n #H0$ #HHHHHHH#HHHHHHH# $0H#\n  ###H #H $  H H  $ H# H### \n   $##H#######H#######H##$  \n   ## H     $ H $     H ##  \n   # H##HHHHHH#HHHHHH##H #  \n $  H###HHH#HHHHH#HHH###H&$ \n############################",
+"#    -     &    -    # $    \n####H ########## H#### ####H\n####H #  ##### # H####   $ H\n#$##H # #####  # H##$# H####\n####H #  ##### # H#### H$   \n##$#H # #####  # H#$## ####H\n####H #  ##### # H####    $H\n#$##H # #####  # H#### H####\n####H #  ##### # H ### H $  \n##$#H # #####  # H#### ####H\n####H #   #### # H#$##  $  H\n#$##H #$#####$$# H#### H####\n####H ########## H##$  H  $ \n##$#H ########## H#### ####H\n####H  0     0   H####  0  H\n############################",
+"                S           \n 0-         -&  S     -     \n H H       H H  S    H H   H\nH  HH     H   H S   H   H  H\n #$H H   H #$# HS  H #$# H-H\n ##H  ---H0### H---H0#H#   H\n@##H##X##@##@##@##X##@H#X##H\n#  H  X  #  $###  $# #H X  H\n#--H--X--# H#----H----H-#--H\n#  H  X  # H#  # HXH #0 $  H\n#X@H#@#X@##H##@##@XH@##@#X#H\n X####   ##H##   #XH##   X#H\n   H--- --#H#-- --XH#-- --#H\n  #H#  $  #H#  $  #H   $  #H\n $#H#  @  #H#  @  #H#  @  #H\n#X H X#@## H ##@## H ##@#X H",
+"                            \n          00 SS 00          \n         $$$S##S$$$         \n   $$$$$S@@@@@@@@@@S$$$$$   \n  S######          ######S  \n  SSS                  SSS  \n    S                  S    \n    S                  S    \n    S                  S    \n    S                  S    \n    S                  S    \n    S                  S    \n    S                  S    \n    S                  S    \n    S          &       S    \n@######@#####@@#####@######@",
+"                            \n         H##    ##H         \n        H##      ##H        \n       H##        ##H       \n      H##$  0     $##H      \n  $--H################H--$0 \n H#H   ##$        $##   H#H \n HH#H   ## $    $ ##   H#HH \n $HH#H0  ####  ####   H#HH$ \n  $HH#H   ###  ###   H#HH$  \n   $HH#H   ##$&##   H#HH$   \n    $HH#H   ####   H#HH$    \n     $HH#H   HH   H#HH$     \n      $HH#H  HH  H#HH$      \n$  0   $H##H HH H##H$   0  $\n############################",
+" ----        0&        ---- \nH    ##H$          $H##    H\nH    ##H$          $H##    H\nH     ##H$        $H##     H\nH$ $  ##H$        $H##  $ $H\nH####H ##H$      $H## H####H\nH$  $H ##H$      $H## H$  $H\nH#####H ##H$    $H## H#####H\nH$0 0$H ##H$    $H## H$0 0$H\nH######H ##H$  $H## H######H\nH$    $H ##H$  $H## H$    $H\nH#######H ##H$$H## H#######H\nH$     $H ######## H$     $H\nH########H ###X## H########H\nH$      $H $$#X$$ H$      $H\n#############@@##S##########",
+];
+
+// =============================================================================
+// THE GAME — Lode Runner. Goal: grab every coin in the level, then climb the
+// revealed exit ladder out the top. Dig holes (Z/X) to trap guards: a trapped
+// guard coughs its coin onto the lip for you to snatch. Losing: a guard
+// touches you (or a hole refills on you) — 5 lives, death reloads the level.
+// Score: 250 per coin, 500 per level. Harder: the classic 150 layouts, denser
+// guards and thinner margins as levels climb.
+// =============================================================================
+const COLS = 28, ROWS = 16;
+const TICKS_PER_SEC = 25;            // plugin runs 45/s (22ms); slowed by request
+const parsedLevels = LEVEL_TEXTS.map(parseLevel);
+
+const gfx = '3d';   // 3D-lite only; the 2D-classic toggle was removed by request
+const unlocked0 = FIXED_SEED ? 0 : saved.get('unlocked', 0);
+let unlocked = Math.min(Math.max(unlocked0 | 0, 0), LEVEL_TEXTS.length - 1);
+let startLevel = unlocked;
+
+let s = null;                        // engine state
+let levelIdx = 0, lives = 5, scoreAtLevelStart = 0;
+let transition = 0, pending = null;  // pending: 'respawn' | 'next'
+let tickAcc = 0, animTime = 0;
+let combo = 0, lastGoldAt = -9;
+let levelGroup, brickMeshes = new Map(), goldMeshes = new Map(), guardActors = [], exitGroup = null;
+let playerActor = null;
+let hudCache = '';
+const MATS = {}, GEO = {};
+
+const WX = tx => tx - COLS / 2 + 0.5;
+const WY = ty => ROWS / 2 - ty - 0.5;
+const aWX = a => a.px / SUB - COLS / 2 + 0.5;
+const aWY = a => ROWS / 2 - a.py / SUB - 0.5;
+
+function pair(lit) {
+  return { '3d': lit };
+}
+
+function build() {
+  const C = h => new THREE.Color(h);
+  const mix = (a, b, t) => C(a).lerp(C(b), t);
+  const std = (color, opts = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.75, ...opts });
+  Object.assign(MATS, {
+    brick:     pair(std(mix(PALETTE.red, PALETTE.background, 0.30), { roughness: 0.9 }), mix(PALETTE.red, PALETTE.background, 0.18)),
+    brickWarn: pair(std(mix(PALETTE.red, PALETTE.yellow, 0.55), { emissive: C(PALETTE.yellow), emissiveIntensity: 0.35 }), C(PALETTE.yellow)),
+    trap:      pair(std(mix(PALETTE.red, PALETTE.background, 0.30).lerp(C(PALETTE.foreground), 0.10), { roughness: 0.9 }), mix(PALETTE.red, PALETTE.background, 0.18)),
+    concrete:  pair(std(mix(PALETTE.muted, PALETTE.foreground, 0.38), { roughness: 0.95 }), mix(PALETTE.muted, PALETTE.foreground, 0.30)),
+    ladder:    pair(std(mix(PALETTE.yellow, PALETTE.background, 0.12), { roughness: 0.6 }), mix(PALETTE.yellow, PALETTE.background, 0.08)),
+    rope:      pair(std(mix(PALETTE.foreground, PALETTE.background, 0.25), { roughness: 0.8 }), C(PALETTE.foreground)),
+    gold:      pair(std(C(PALETTE.yellow), { metalness: 0.55, roughness: 0.35, emissive: C(PALETTE.yellow), emissiveIntensity: 0.55 }), C(PALETTE.yellow)),
+    exit:      pair(std(mix(PALETTE.yellow, PALETTE.background, 0.12), { roughness: 0.6, emissive: C(PALETTE.accent), emissiveIntensity: 0.5 }), C(PALETTE.accent)),
+    playerBody: pair(std(C(PALETTE.accent), { roughness: 0.5, emissive: C(PALETTE.accent), emissiveIntensity: 0.3 }), C(PALETTE.accent)),
+    playerHead: pair(std(mix(PALETTE.accent, PALETTE.foreground, 0.82), { roughness: 0.6 }), mix(PALETTE.accent, PALETTE.foreground, 0.82)),
+    playerCap:  pair(std(mix(PALETTE.accent, PALETTE.background, 0.45), { roughness: 0.7 }), mix(PALETTE.accent, PALETTE.background, 0.45)),
+    guardBody:  pair(std(C(PALETTE.magenta), { roughness: 0.55, emissive: C(PALETTE.magenta), emissiveIntensity: 0.2 }), C(PALETTE.magenta)),
+    guardHead:  pair(std(mix(PALETTE.magenta, PALETTE.foreground, 0.78), { roughness: 0.6 }), mix(PALETTE.magenta, PALETTE.foreground, 0.78)),
+    guardCap:   pair(std(mix(PALETTE.magenta, PALETTE.background, 0.42), { roughness: 0.7 }), mix(PALETTE.magenta, PALETTE.background, 0.42)),
+    dark:       pair(std(mix(PALETTE.foreground, PALETTE.background, 0.2), { roughness: 0.7 }), mix(PALETTE.foreground, PALETTE.background, 0.2)),
+    panel:      pair(std(mix(PALETTE.background, PALETTE.foreground, 0.10), { roughness: 0.95 }), mix(PALETTE.background, PALETTE.foreground, 0.07)),
+    frame:      pair(std(mix(PALETTE.background, PALETTE.foreground, 0.22), { roughness: 0.9 }), mix(PALETTE.background, PALETTE.foreground, 0.18)),
+  });
+  GEO.box = new THREE.BoxGeometry(1, 1, 1);
+  GEO.gold = new THREE.CylinderGeometry(0.19, 0.19, 0.08, 18);
+
+  // framed backdrop the playfield sits on, and catches actor shadows
+  const frameMesh = makeBox('frame', COLS + 1.7, ROWS + 1.7, 0.3, 0, 0, -0.78, scene);
+  frameMesh.userData.noCast = true;
+  const panel = makeBox('panel', COLS + 0.9, ROWS + 0.9, 0.3, 0, 0, -0.52, scene);
+  panel.receiveShadow = true;
+  panel.userData.noCast = true;
+
+  levelGroup = new THREE.Group();
+  scene.add(levelGroup);
+  initParticles();
+  applyGfx();
+}
+
+function makeBox(key, w, h, d, x, y, z, parent) {
+  const m = new THREE.Mesh(GEO.box, MATS[key][gfx]);
+  m.scale.set(w, h, d);
+  m.position.set(x, y, z);
+  m.castShadow = gfx === '3d';
+  m.receiveShadow = true;
+  m.userData.gfxKey = key;
+  parent.add(m);
+  return m;
+}
+
+function setMat(mesh, key) {
+  mesh.material = MATS[key][gfx];
+  mesh.userData.gfxKey = key;
+}
+
+function makeLadder(key) {
+  const g = new THREE.Group();
+  makeBox(key, 0.09, 1.04, 0.09, -0.30, 0, 0, g);
+  makeBox(key, 0.09, 1.04, 0.09, 0.30, 0, 0, g);
+  for (const ry of [-0.30, 0, 0.30]) makeBox(key, 0.68, 0.08, 0.08, 0, ry, 0, g);
+  return g;
+}
+
+function makeGold(parent, x, y, z) {
+  const m = new THREE.Mesh(GEO.gold, MATS.gold[gfx]);
+  m.rotation.x = Math.PI / 2;
+  m.position.set(x, y, z);
+  m.castShadow = gfx === '3d';
+  m.userData.gfxKey = 'gold';
+  parent.add(m);
+  return m;
+}
+
+function makeLimb(key, w, len, d, x, y, parent) {
+  const pivot = new THREE.Group();
+  pivot.position.set(x, y, 0);
+  parent.add(pivot);
+  makeBox(key, w, len, d, 0, -len / 2, 0, pivot);
+  return pivot;
+}
+
+// Player — the slim, upright runner of the 1983 sprite set, stride animated.
+function makePlayer() {
+  const g = new THREE.Group();
+  makeBox('playerBody', 0.44, 0.46, 0.34, 0, 0.05, 0, g);      // torso
+  makeBox('playerHead', 0.36, 0.32, 0.36, 0, 0.40, 0, g);      // head
+  makeBox('playerCap', 0.38, 0.10, 0.38, 0, 0.59, 0, g);       // hair cap
+  makeBox('dark', 0.08, 0.09, 0.03, -0.10, 0.43, 0.19, g);     // eyes
+  makeBox('dark', 0.08, 0.09, 0.03, 0.10, 0.43, 0.19, g);
+  const legL = makeLimb('dark', 0.15, 0.32, 0.18, -0.12, -0.14, g);
+  const legR = makeLimb('dark', 0.15, 0.32, 0.18, 0.12, -0.14, g);
+  const armL = makeLimb('playerBody', 0.13, 0.38, 0.16, -0.29, 0.20, g);
+  const armR = makeLimb('playerBody', 0.13, 0.38, 0.16, 0.29, 0.20, g);
+  const carried = makeGold(g, 0.42, 0.02, 0.28);
+  carried.visible = false;
+  g.scale.setScalar(1.08);
+  return { group: g, carried, legL, legR, armL, armR, base: 1.08, amp: 0.8 };
+}
+
+// Guard — the heavy, horn-headed, hunched pursuer of the same sprite set:
+// wider build, slower stride, two horns, head thrust forward.
+function makeGuard() {
+  const g = new THREE.Group();
+  const upper = new THREE.Group();
+  upper.position.set(0, -0.16, 0);
+  upper.rotation.z = -0.10;                                    // the hunch
+  g.add(upper);
+  makeBox('guardBody', 0.62, 0.48, 0.42, 0, 0.20, 0, upper);   // torso
+  makeBox('guardHead', 0.44, 0.34, 0.40, 0.05, 0.54, 0, upper);// head, thrust forward
+  const hornL = makeBox('guardCap', 0.11, 0.20, 0.11, -0.16, 0.70, 0, upper);
+  hornL.rotation.z = 0.35;
+  const hornR = makeBox('guardCap', 0.11, 0.20, 0.11, 0.26, 0.70, 0, upper);
+  hornR.rotation.z = -0.35;
+  makeBox('dark', 0.09, 0.09, 0.03, -0.06, 0.57, 0.21, upper); // eyes
+  makeBox('dark', 0.09, 0.09, 0.03, 0.16, 0.57, 0.21, upper);
+  const legL = makeLimb('guardCap', 0.20, 0.30, 0.22, -0.17, -0.12, g);
+  const legR = makeLimb('guardCap', 0.20, 0.30, 0.22, 0.17, -0.12, g);
+  const armL = makeLimb('guardBody', 0.18, 0.40, 0.20, -0.41, 0.32, upper);
+  const armR = makeLimb('guardBody', 0.18, 0.40, 0.20, 0.41, 0.32, upper);
+  const carried = makeGold(g, 0.50, 0.02, 0.30);
+  carried.visible = false;
+  g.scale.setScalar(1.14);
+  return { group: g, carried, legL, legR, armL, armR, base: 1.14, amp: 0.55 };
+}
+
+// ---- particles -------------------------------------------------------------
+const P_COUNT = 240;
+let pPoints, pPos, pVel, pLife, pCursor = 0;
+function initParticles() {
+  pPos = new Float32Array(P_COUNT * 3).fill(999);
+  pVel = new Float32Array(P_COUNT * 3);
+  pLife = new Float32Array(P_COUNT);
+  const colors = new Float32Array(P_COUNT * 3);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  pPoints = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.20, vertexColors: true, transparent: true, opacity: 0.95 }));
+  pPoints.frustumCulled = false;
+  pPoints.userData.colors = colors;
+  scene.add(pPoints);
+}
+function burst(x, y, hex, count = 12, speed = 4.5) {
+  const c = new THREE.Color(hex), colors = pPoints.userData.colors;
+  for (let n = 0; n < count; n++) {
+    const i = pCursor;
+    pCursor = (pCursor + 1) % P_COUNT;
+    pPos.set([x, y, 0.8], i * 3);
+    const a = random() * Math.PI * 2, sp = speed * (0.35 + random() * 0.85);
+    pVel.set([Math.cos(a) * sp, Math.sin(a) * sp + 2.2, 0], i * 3);
+    pLife[i] = 0.45 + random() * 0.5;
+    colors.set([c.r, c.g, c.b], i * 3);
+  }
+  pPoints.geometry.attributes.color.needsUpdate = true;
+}
+
+// ---- graphics mode -----------------------------------------------------------
+function applyGfx() {
+  scene.traverse(o => {
+    if (o.isMesh && o.userData.gfxKey) {
+      o.material = MATS[o.userData.gfxKey][gfx];
+      if (!o.userData.noCast) o.castShadow = gfx === '3d';
+    }
+  });
+  if (gfx === '3d') camera.position.set(2.6, 1.9, 30);
+  else camera.position.set(0, 0, 30);
+  camera.lookAt(0, 0, 0);
+}
+function resized() {
+  const aspect = innerWidth / innerHeight;
+  const viewH = Math.max(ROWS + 3.4, (COLS + 2.2) / aspect);   // extra headroom so the HUD clears the frame
+  camera.left = -viewH * aspect / 2;
+  camera.right = viewH * aspect / 2;
+  camera.top = viewH / 2;
+  camera.bottom = -viewH / 2;
+  camera.updateProjectionMatrix();
+}
+
+// ---- level / round ------------------------------------------------------------
+function loadLevel(idx) {
+  levelIdx = idx;
+  const parsed = parsedLevels[idx];
+  s = createState(parsed);
+  tickAcc = 0;
+  while (levelGroup.children.length) levelGroup.remove(levelGroup.children[0]);
+  brickMeshes.clear();
+  goldMeshes.clear();
+  guardActors = [];
+
+  for (let ty = 0; ty < parsed.height; ty++) {
+    for (let tx = 0; tx < parsed.width; tx++) {
+      const code = parsed.tiles[ty][tx];
+      const x = WX(tx), y = WY(ty);
+      if (code === T.BRICK) {
+        const m = makeBox('brick', 0.93, 0.93, 0.55, x, y, 0.10, levelGroup);
+        m.userData.noCast = true; m.castShadow = false;   // slab shadows smear the panel; actors still cast
+        brickMeshes.set(ck(tx, ty), { mesh: m, tx, ty });
+      } else if (code === T.TRAP) {
+        const m = makeBox('trap', 0.93, 0.93, 0.55, x, y, 0.10, levelGroup);   // false brick: looks solid, falls through
+        m.userData.noCast = true; m.castShadow = false;
+      } else if (code === T.SOLID) {
+        const m = makeBox('concrete', 0.97, 0.97, 0.70, x, y, 0.08, levelGroup);
+        m.userData.noCast = true; m.castShadow = false;
+      } else if (code === T.LADDER) {
+        const lad = makeLadder('ladder');
+        lad.position.set(x, y, 0.12);
+        levelGroup.add(lad);
+      } else if (code === T.ROPE) {
+        makeBox('rope', 1.02, 0.10, 0.10, x, y + 0.30, 0.15, levelGroup);
+      }
+    }
+  }
+  for (const gpos of parsed.gold) {
+    const m = makeGold(levelGroup, WX(gpos.x), WY(gpos.y), 0.42);
+    goldMeshes.set(ck(gpos.x, gpos.y), m);
+  }
+  exitGroup = new THREE.Group();
+  for (const e of parsed.exitCells) {
+    const lad = makeLadder('exit');
+    lad.position.set(WX(e.x), WY(e.y), 0.12);
+    exitGroup.add(lad);
+  }
+  exitGroup.visible = false;
+  levelGroup.add(exitGroup);
+
+  playerActor = makePlayer();
+  levelGroup.add(playerActor.group);
+  for (const _g of s.guards) {
+    const actor = makeGuard();
+    levelGroup.add(actor.group);
+    guardActors.push(actor);
+  }
+  hudCache = '';
+}
+
+function refreshTitle() {
+  const el = $('start-level');
+  if (el) el.textContent = `Start at level ${startLevel + 1} of ${LEVEL_TEXTS.length} · unlocked to ${unlocked + 1} · ← → choose`;
+}
+
+function reset() {
+  score = 0;
+  lives = 5;
+  combo = 0;
+  transition = 0;
+  pending = null;
+  scoreAtLevelStart = 0;
+  loadLevel(startLevel);
+  refreshTitle();
+}
+
+function inputNow() {
+  return {
+    left: isHeld('left'), right: isHeld('right'), up: isHeld('up'), down: isHeld('down'),
+    digLeft: isHeld('digLeft'), digRight: isHeld('digRight'),
+  };
+}
+
+function onEvent(ev) {
+  if (ev === 'gold') {
+    score += 250;
+    combo = (animTime - lastGoldAt < 1.2) ? combo + 1 : 0;
+    lastGoldAt = animTime;
+    sound(1100 + combo * 90, 0.09, 'triangle', 1900, 0.14);
+    burst(aWX(s.player), aWY(s.player), PALETTE.yellow, 10, 3.5);
+  } else if (ev === 'dig') {
+    noise(0.22, 0.35, 900);                        // crumbling brick
+    sound(150, 0.22, 'triangle', 60, 0.28);        // hollow thud as the hole opens
+  } else if (ev === 'cough') {
+    sound(700, 0.08, 'sine', 1100, 0.12);
+  } else if (ev === 'guardGold') {
+    sound(500, 0.07, 'square', 350, 0.05);
+  } else if (ev === 'guardHole') {
+    noise(0.18, 0.18, 420);
+    const g = s.guards.find(gg => gg.inHole);
+    if (g) burst(aWX(g), aWY(g), PALETTE.magenta, 8, 3);
+  } else if (ev === 'guardDie') {
+    noise(0.25, 0.25, 300);
+    shake = Math.max(shake, 0.25);
+  }
+}
+
+function startDeath() {
+  lives--;
+  pending = 'respawn';
+  transition = 1.0;
+  shake = 0.55;
+  sound(320, 0.45, 'sawtooth', 70, 0.22);
+  burst(aWX(s.player), aWY(s.player), PALETTE.red, 22, 5);
+}
+
+function onLevelClear() {
+  score += 500;
+  for (const f of [523, 659, 784]) sound(f, 0.18, 'triangle', f, 0.12);
+  burst(aWX(s.player), aWY(s.player), PALETTE.yellow, 26, 5.5);
+  const nextUnlocked = Math.min(levelIdx + 1, LEVEL_TEXTS.length - 1);
+  if (!FIXED_SEED && nextUnlocked > unlocked) {
+    unlocked = nextUnlocked;
+    saved.set('unlocked', unlocked);
+  }
+  if (levelIdx >= LEVEL_TEXTS.length - 1) {
+    endRound(true, { title: 'YOU WIN', detail: `All ${LEVEL_TEXTS.length} levels cleared · Score ${formatScore(score)}` });
+    return;
+  }
+  pending = 'next';
+  transition = 1.15;
+  $('banner').textContent = `LEVEL ${levelIdx + 2}`;
+}
+
+function finishTransition() {
+  if (pending === 'respawn') {
+    if (lives <= 0) {
+      endRound(false, { title: 'GAME OVER', detail: `Level ${levelIdx + 1} · Score ${formatScore(score)}` });
+      scoreAtLevelStart = score;   // a fresh run from reset() zeroes this anyway
+    } else {
+      score = scoreAtLevelStart;   // coins banked this level are lost with the life
+      combo = 0;
+      loadLevel(levelIdx);
+    }
+  } else if (pending === 'next') {
+    scoreAtLevelStart = score;
+    combo = 0;
+    loadLevel(levelIdx + 1);
+  }
+  pending = null;
+}
+
+function update(dt) {
+  if (transition > 0) {
+    transition -= dt;
+    if (transition <= 0) finishTransition();
+    return;
+  }
+  if (wasPressed('restart')) { startDeath(); return; }
+  tickAcc += dt * TICKS_PER_SEC;
+  let guard = 0;
+  while (tickAcc >= 1 && guard++ < 4) {
+    tickAcc -= 1;
+    tick(s, inputNow());
+    for (const ev of s.events) onEvent(ev);
+    s.events.length = 0;
+    if (s.status === 'dead') { startDeath(); break; }
+    if (s.status === 'won') { onLevelClear(); break; }
+  }
+}
+
+// ---- drawing (looks only; rules live in update) --------------------------------
+function syncActor(actor, a, isPlayer) {
+  const g = actor.group;
+  g.visible = !a.dead;
+  g.scale.x = a.face < 0 ? -actor.base : actor.base;
+  let x = aWX(a), y = aWY(a);
+  if (a.moving && !a.falling) y += Math.abs(Math.sin(a.frame * 0.7)) * 0.05;
+  g.rotation.z = 0;
+  if (a.falling) g.rotation.z = -a.face * 0.10;
+  // stride: legs scissor in the play plane, arms swing against them
+  const sw = (a.moving && !a.falling) ? Math.sin(a.frame * 0.55) : 0;
+  let lL = sw * actor.amp, lR = -sw * actor.amp;
+  let aL = -sw * actor.amp * 0.85, aR = sw * actor.amp * 0.85;
+  if (a.falling) { lL = 0.5; lR = -0.45; aL = -2.2; aR = 2.2; }
+  else if (a.onLadder) { aL = -2.5; aR = 2.5; }
+  if (isPlayer) {
+    if (a.onRope) { aL = -2.7; aR = 2.7; lL = Math.sin(animTime * 2.2) * 0.18; lR = -lL; y -= 0.24; }
+    if (a.digging > 0) { g.rotation.z = -a.face * 0.5; x += a.face * 0.18; y -= 0.08; aR = 0.95; aL = -0.5; }
+  } else {
+    if (a.inHole && !a.climbing) y -= 0.30;                    // settled: runnable-over
+    if (a.climbing) { g.rotation.z = Math.sin(animTime * 30) * 0.12; aL = Math.sin(animTime * 24) * 0.8; aR = -aL; }
+    actor.carried.visible = a.carrying && !a.dead;
+  }
+  actor.legL.rotation.set(0, 0, lL);
+  actor.legR.rotation.set(0, 0, lR);
+  actor.armL.rotation.set(0, 0, aL);
+  actor.armR.rotation.set(0, 0, aR);
+  g.position.set(x, y, 0.38);
+}
+
+function draw(dt) {
+  if (state === 'paused' || !s) return;
+  animTime += dt;
+
+  // bricks: hidden while dug, flashing back as the hole is about to refill
+  const holeByKey = new Map(s.holes.map(h => [ck(h.x, h.y), h]));
+  for (const [key, b] of brickMeshes) {
+    const h = holeByKey.get(key);
+    if (s.tiles[b.ty][b.tx] === T.BRICK) { b.mesh.visible = true; if (b.mesh.userData.gfxKey !== 'brick') setMat(b.mesh, 'brick'); }
+    else if (h && h.timer <= DIG_WARN) { b.mesh.visible = true; if (b.mesh.userData.gfxKey !== 'brickWarn') setMat(b.mesh, 'brickWarn'); }
+    else b.mesh.visible = false;
+  }
+  for (const [key, m] of goldMeshes) {
+    m.visible = !!s.goldSet[key];
+    if (m.visible) m.rotation.y = animTime * 2.5 + (m.position.x * 0.7);
+  }
+  exitGroup.visible = s.revealed;
+  if (s.revealed && gfx === '3d') MATS.exit['3d'].emissiveIntensity = 0.45 + 0.3 * Math.sin(animTime * 5);
+
+  syncActor(playerActor, s.player, true);
+  s.guards.forEach((g, i) => syncActor(guardActors[i], g, false));
+
+  // particles
+  for (let i = 0; i < P_COUNT; i++) {
+    if (pLife[i] <= 0) continue;
+    pLife[i] -= dt;
+    if (pLife[i] <= 0) { pPos[i * 3 + 1] = 999; continue; }
+    pPos[i * 3] += pVel[i * 3] * dt;
+    pPos[i * 3 + 1] += pVel[i * 3 + 1] * dt;
+    pVel[i * 3 + 1] -= 7 * dt;
+  }
+  pPoints.geometry.attributes.position.needsUpdate = true;
+
+  $('banner').classList.toggle('show', pending === 'next' && transition > 0);
+  const hudTxt = `LEVEL ${levelIdx + 1}/${LEVEL_TEXTS.length} · LIVES ${Math.max(lives, 0)} · GOLD ${s.goldLeft + s.goldCarried}`;
+  if (hudTxt !== hudCache) { hudCache = hudTxt; $('status').textContent = hudTxt; }
+}
+
+function screenInput(code) {
+  if (state !== 'title' && state !== 'over' && state !== 'won') return false;
+  let d = 0;
+  if (code === 'ArrowLeft' || code === 'KeyA') d = -1;
+  else if (code === 'ArrowRight' || code === 'KeyD') d = 1;
+  if (!d) return false;
+  const nl = Math.min(Math.max(startLevel + d, 0), unlocked);
+  if (nl !== startLevel) {
+    startLevel = nl;
+    loadLevel(startLevel);
+    refreshTitle();
+  }
+  return true;
+}
+
+// =============================================================================
+// THE FRAME, PART TWO: screens, rounds and the loop. Keep it.
+// =============================================================================
+$('best').textContent = best === null ? '—' : formatScore(best);
+
+function show(next) {
+  state = next;
+  for (const id of ['title', 'paused', 'over', 'help']) $(id).classList.toggle('show', id === next || (id === 'over' && next === 'won'));
+}
+
+function startRound() {
+  reset();
+  _stepPressed.clear();               // the key that started the round is not its first move
+  _stepClicks.clear();
+  show('playing');
+  sound(440, 0.12, 'square', 880);
+}
+
+function endRound(won, { title, detail } = {}) {
+  if (state !== 'playing') return;
+  // A first round that scored nothing sets no best worth cheering.
+  const isBest = BEST_IS === 'lower' ? won && (best === null || score < best) : score > (best ?? 0);
+  if (isBest) { best = score; saved.set('best', best); $('best').textContent = formatScore(best); }
+  $('over-title').textContent = title ?? (won ? 'YOU WIN' : 'GAME OVER');
+  $('over-detail').textContent = detail ?? `Score ${formatScore(score)}`;
+  $('over-best').textContent = isBest ? 'New best!' : '';
+  show(won ? 'won' : 'over');
+}
+
+for (const line of document.querySelectorAll('.leave')) line.hidden = history.length <= 1;
+
+// The loop: keys → fixed-step simulation → draw → render. Game rules never run in draw.
+const STEP = 1 / 120, _clock = new THREE.Clock();
+let _accumulator = 0;
+
+function frame() {
+  const dt = Math.min(_clock.getDelta(), 0.1);       // a hidden window must not leap ahead
+
+  if (wasPressed('mute')) { _muted = !_muted; saved.set('muted', _muted); }
+  if (state === 'help') {
+    if (_pressed.size) show(_helpFrom);
+  } else if (wasPressed('help') && state !== 'playing') {
+    _helpFrom = state;
+    show('help');
+  } else if ((state === 'title' || state === 'over' || state === 'won') && wasPressed('pause') && history.length > 1) {
+    history.back();                                      // back to Game Vibes, which opened the game
+  } else if (state === 'title' || state === 'over' || state === 'won') {
+    const kept = typeof screenInput === 'function' && [..._pressed].some(code => screenInput(code));
+    if (!kept && (wasPressed('action') || wasClicked(0))) startRound();
+  } else if (state === 'paused') {
+    if (wasPressed('pause')) show('playing');
+    else if (wasPressed('leave') && history.length > 1) history.back();   // back to Game Vibes, mid-round
+  } else if (wasPressed('pause')) {
+    show('paused');
+  } else {
+    _accumulator += dt;
+    for (let steps = 0; _accumulator >= STEP && steps < 12 && state === 'playing'; steps++) {
+      _inStep = true;
+      update(STEP);
+      _inStep = false;
+      _stepPressed.clear();
+      _stepClicks.clear();
+      _accumulator -= STEP;
+    }
+  }
+  if (state !== 'playing') { _accumulator = 0; _stepPressed.clear(); _stepClicks.clear(); }
+  _pressed.clear();
+  _clicks.clear();
+
+  if (typeof draw === 'function') draw(dt, _accumulator / STEP);
+  $('score').textContent = formatScore(score);
+  shake = Math.max(0, shake - dt);
+  const shakeX = (Math.random() - 0.5) * shake, shakeY = (Math.random() - 0.5) * shake;
+  camera.position.x += shakeX;
+  camera.position.y += shakeY;
+  renderer.render(scene, camera);
+  camera.position.x -= shakeX;
+  camera.position.y -= shakeY;
+}
+
+build();
+if (typeof resized === 'function') resized();
+reset();
+renderer.setAnimationLoop(frame);
+</script>
+</body>
+</html>
