@@ -1335,9 +1335,23 @@ function draw(dt) {
     else if (h && h.timer <= DIG_WARN) { b.mesh.visible = true; if (b.mesh.userData.gfxKey !== 'brickWarn') setMat(b.mesh, 'brickWarn'); }
     else b.mesh.visible = false;
   }
+  // Coins coughed up by trapped guards (or dropped by crushed ones) land on
+  // cells that held no coin at level start — spawn their meshes on demand.
+  for (const key in s.goldSet) {
+    if (!goldMeshes.has(key)) {
+      const [gx, gy] = key.split(',').map(Number);
+      const m = makeGold(levelGroup, WX(gx), WY(gy), 0.42);
+      m.userData.born = animTime;
+      goldMeshes.set(key, m);
+    }
+  }
   for (const [key, m] of goldMeshes) {
     m.visible = !!s.goldSet[key];
-    if (m.visible) m.rotation.y = animTime * 2.5 + (m.position.x * 0.7);
+    if (m.visible) {
+      m.rotation.y = animTime * 2.5 + (m.position.x * 0.7);
+      const age = animTime - (m.userData.born ?? -9);
+      m.scale.setScalar(age < 0.4 ? 0.5 + (age / 0.4) * 0.65 : 1);   // little pop-in as it lands
+    }
   }
   exitGroup.visible = s.revealed;
   if (s.revealed && gfx === '3d') MATS.exit['3d'].emissiveIntensity = 0.45 + 0.3 * Math.sin(animTime * 5);
